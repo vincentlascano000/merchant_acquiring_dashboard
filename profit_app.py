@@ -594,6 +594,15 @@ if SEC == SECTIONS[2]:
     c[4].metric("Uplift at floor (annualised)", fmt_php(r.UPLIFT * ANN), f"{fmt_php(r.UPLIFT)} for {PER_LBL}",
                 delta_color="off")
 
+    st.subheader("Entities priced below their floor – repriced MDR to quote")
+    bt = below.sort_values("UPLIFT", ascending=False)[["NAME", "INDUSTRY", "MCC", "VOLUME", "TICKET", "WTD_IC",
+                                                        "WTD_MDR", "FLOOR", "GAP_BPS", "UPLIFT"]].copy()
+    bt["ANN"] = bt.UPLIFT * ANN
+    bt.columns = ["Name", "Main industry", "Main MCC", "Volume", "Avg ticket", "Wtd IC", "Current MDR",
+                  "Repriced MDR (floor)", "Gap (bps)", "Uplift to floor (period)", "Uplift (annualised)"]
+    money_table(bt, {"Volume": "{:,.0f}", "Avg ticket": "{:,.0f}", "Wtd IC": "{:.2%}", "Current MDR": "{:.2%}",
+                     "Repriced MDR (floor)": "{:.2%}", "Gap (bps)": "{:+.1f}", "Uplift to floor (period)": "{:,.0f}",
+                     "Uplift (annualised)": "{:,.0f}"}, height=380)
     def _grp(t):
         v = t.VOLUME.sum()
         return pd.Series({
@@ -640,15 +649,6 @@ if SEC == SECTIONS[2]:
                                title="Gap to floor by ticket size")
                     .add_hline(y=0, line_dash="dash", line_color="grey")
                     .update_layout(height=460, legend_title_text=""), width="stretch")
-    st.subheader("Entities priced below their floor – repriced MDR to quote")
-    bt = below.sort_values("UPLIFT", ascending=False)[["NAME", "INDUSTRY", "MCC", "VOLUME", "TICKET", "WTD_IC",
-                                                        "WTD_MDR", "FLOOR", "GAP_BPS", "UPLIFT"]].copy()
-    bt["ANN"] = bt.UPLIFT * ANN
-    bt.columns = ["Name", "Main industry", "Main MCC", "Volume", "Avg ticket", "Wtd IC", "Current MDR",
-                  "Repriced MDR (floor)", "Gap (bps)", "Uplift to floor (period)", "Uplift (annualised)"]
-    money_table(bt, {"Volume": "{:,.0f}", "Avg ticket": "{:,.0f}", "Wtd IC": "{:.2%}", "Current MDR": "{:.2%}",
-                     "Repriced MDR (floor)": "{:.2%}", "Gap (bps)": "{:+.1f}", "Uplift to floor (period)": "{:,.0f}",
-                     "Uplift (annualised)": "{:,.0f}"}, height=380)
     cA, cB = st.columns(2)
     cA.download_button("Download floor by group (CSV)", gs.to_csv(index=False).encode(),
                        file_name=f"mdr_floor_by_{grp.lower()}.csv", key="fl_dl1")
