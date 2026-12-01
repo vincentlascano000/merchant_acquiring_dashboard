@@ -206,10 +206,19 @@ def fmt_php(x):
         return "-"
     if abs(x) < 0.5:
         return "₱0"
+    sign = "-" if x < 0 else ""          # sign BEFORE ₱ so Streamlit reads negatives as red / down
+    x = abs(x)
     for div, s in [(1e9, "B"), (1e6, "M"), (1e3, "K")]:
-        if abs(x) >= div:
-            return f"₱{x/div:,.2f}{s}"
-    return f"₱{x:,.0f}"
+        if x >= div:
+            return f"{sign}₱{x/div:,.2f}{s}"
+    return f"{sign}₱{x:,.0f}"
+
+
+def fmt_delta(x):
+    """Signed ₱ change for st.metric deltas: '+₱9.15M' (green ↑) or '-₱23.96M' (red ↓)."""
+    if pd.isna(x) or abs(x) < 0.5:
+        return "₱0"
+    return ("+" if x > 0 else "") + fmt_php(x)
 
 
 def money_table(t, fmt, height=None):
@@ -637,8 +646,8 @@ if SEC == SECTIONS[1]:
                     f"{ch.VOLUME.sum() / tot_v:.1%} of volume", delta_color="off")
         c[1].metric(f"Contribution – current ({PER_LBL})", fmt_php(cur_tot),
                     f"{cur_tot / tot_v * 1e4:+.1f} bps after {EXP:.0f} bps expense", delta_color="off")
-        c[2].metric("Contribution – simulated", fmt_php(new_tot), fmt_php(new_tot - cur_tot))
-        c[3].metric("Annualised change", fmt_php((new_tot - cur_tot) * ANN), f"×{ANN:.2f} of period",
+        c[2].metric("Contribution – simulated", fmt_php(new_tot), f"{fmt_delta(new_tot - cur_tot)} vs current")
+        c[3].metric("Annualised change", fmt_delta((new_tot - cur_tot) * ANN), f"×{ANN:.2f} of period",
                     delta_color="off")
         c[4].metric("Break-even volume loss", be_txt, "above this, repricing loses money", delta_color="off")
         xs = np.linspace(0, 0.6, 61)
