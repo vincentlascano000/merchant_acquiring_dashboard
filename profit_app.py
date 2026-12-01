@@ -661,15 +661,30 @@ if SEC == SECTIONS[1]:
         if SHOW_EXP:
             measures.append((f"Net of interchange + {EXP:.0f} bps expense (contribution)", "CONTRIB",
                              "NEW_CONTRIB", f"bps after {EXP:.0f} bps expense", EXP))
+        rep_mask = g.CHANGED
+        n_rep, n_not = int(rep_mask.sum()), int((~rep_mask).sum())
         for title, cur_col, new_col, bps_lbl, _ in measures:
-            cur_v, new_v = g[cur_col].sum(), g[new_col].sum()
             st.markdown(f"**{title}**")
-            c = st.columns(3)
-            c[0].metric(f"Current ({PER_LBL})", fmt_php(cur_v), f"{cur_v / tot_v * 1e4:+.1f} {bps_lbl}",
-                        delta_color="off")
-            c[1].metric("Simulated", fmt_php(new_v), f"{fmt_delta(new_v - cur_v)} vs current")
-            c[2].metric("Annualised change", fmt_delta((new_v - cur_v) * ANN), f"×{ANN:.2f} of period",
-                        delta_color="off")
+            rows = []
+            for lbl, m in [(f"Repriced ({n_rep:,})", rep_mask), (f"Not repriced ({n_not:,})", ~rep_mask),
+                           ("Total", pd.Series(True, index=g.index))]:
+                cur_v, new_v = g.loc[m, cur_col].sum(), g.loc[m, new_col].sum()
+                vol = g.loc[m, "VOLUME"].sum()
+                rows.append((lbl, cur_v, new_v, vol))
+            for lbl, cur_v, new_v, vol in rows:
+                c = st.columns([1.1, 2, 2, 2])
+                c[0].markdown(f"<div style='padding-top:1.6rem;font-weight:{700 if lbl == 'Total' else 500}'>"
+                              f"{lbl}</div>", unsafe_allow_html=True)
+                c[1].metric(f"Current ({PER_LBL})", fmt_php(cur_v),
+                            f"{cur_v / vol * 1e4:+.1f} {bps_lbl}" if vol else None, delta_color="off")
+                c[2].metric("Simulated", fmt_php(new_v),
+                            f"{fmt_delta(new_v - cur_v)} vs current" if abs(new_v - cur_v) >= 0.5 else "unchanged",
+                            delta_color="normal" if abs(new_v - cur_v) >= 0.5 else "off")
+                c[3].metric("Annualised change", fmt_delta((new_v - cur_v) * ANN), f"×{ANN:.2f} of period",
+                            delta_color="off")
+        st.caption("**Repriced** = merchants whose MDR changes in this scenario. **Not repriced** = everyone else in "
+                   "the segment (unchanged). Total = both. At break-even floor pricing (0 bps margin) the repriced "
+                   "group's simulated contribution is ₱0 – any positive total comes from the not-repriced merchants.")
 
         # ---- sensitivity: one chart per measure (own y-axis – they sit far apart in ₱)
         xs = np.linspace(0, 0.6, 61)
