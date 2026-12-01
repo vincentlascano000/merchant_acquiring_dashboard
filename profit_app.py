@@ -136,7 +136,7 @@ def _parse_dates(s):
 
 
 @st.cache_resource(show_spinner="Loading Card MIS…", max_entries=2)
-def load_card(name, src):
+def load_card(name, src, sig=None):
     d = _read_any(src, name)
     d.columns = [_clean_col(c) for c in d.columns]
     if not is_card(d.columns):
@@ -312,7 +312,7 @@ if st.sidebar.button("Re-scan repo files"):
     load_card.clear()
     st.rerun()
 try:
-    card_raw = load_card(src_name, src)
+    card_raw = load_card(src_name, src, file_sig(src))
 except Exception as e:
     st.error(f"Could not load data: {e}")
     st.stop()
