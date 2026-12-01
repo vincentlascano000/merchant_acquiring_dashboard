@@ -2,19 +2,16 @@
 Merchant Acquiring Dashboard (Total = Card PF/DM + QRPH)   – profitability map lives in profit_app.py
 Run: streamlit run app.py
 Requirements: streamlit>=1.50, pandas, plotly, openpyxl
-
 Data sources - found automatically in the repo (root, data/, data/qrph/, data/card/) by COLUMN HEADERS,
 or uploaded in the sidebar (also auto-detected):
   * Card MIS : YEAR_MONTH, [MAX_TRAN_DATE -> automatic as-of date for the run-rate], PF_DM_TAG, PF_DM_NAME,
                MERCHANT_NAME_ORIG, CARD_ACCEPTOR_ID (MID), INDUSTRY, TRXN_CODE, TOTAL_VOLUME, TOTAL_COUNT, MDR,
                INTERCHANGE_RATE, INTERCHANGE_EXPENSE_PHP
   * QRPH     : YEAR_MONTH, VOLUME_POSTED, TXN_COUNT_POSTED (other columns ignored)
-
 Run-rate rule (per source): ONLY each source's latest month is run-rated (MTD x days / as-of day).
 Every prior month (incl. MoM / YoY / YTD LY bases) = actual, simple summation.
 Active merchant / sub-merchant = net volume > 0 in the period (counts are never run-rated).
-Resource use: only needed columns are read, rows are pre-aggregated, data is cached once (cache_resource),
-and only the selected section is rendered.
+Data reloads automatically when a repo file is replaced (cache key includes file modified-time + size).
 """
 import calendar
 import os
@@ -157,6 +154,14 @@ def _parse_dates(s):
     return out
 
 
+def file_sig(src):
+    """Fingerprint of a data source – changes whenever the file is replaced, which forces a reload."""
+    if isinstance(src, str) and os.path.exists(src):
+        stt = os.stat(src)
+        return (float(stt.st_mtime), int(stt.st_size))
+    return (str(getattr(src, "name", "")), int(getattr(src, "size", 0) or 0))
+
+
 @st.cache_resource(show_spinner="Loading files…", max_entries=2)
 def load_sources(files, sig=None):
     card, qr, log = [], [], []
@@ -173,7 +178,6 @@ def load_sources(files, sig=None):
             log.append(f"✅ **{name}** → QRPH")
         else:
             log.append(f"⚠️ **{name}** not recognised (needs Card MIS or QRPH columns) – skipped")
-
     cdf = None
     if card:
         cdf = pd.concat(card, ignore_index=True)
@@ -198,7 +202,6 @@ def load_sources(files, sig=None):
         if DATE_COL in cdf.columns:
             aggs[DATE_COL] = (DATE_COL, "max")
         cdf = cdf.groupby(AGG_KEYS, as_index=False, sort=False).agg(**aggs)
-
     qdf = None
     if qr:
         q = pd.concat(qr, ignore_index=True)
@@ -226,7 +229,7 @@ def _sniff_header(path):
     return []
 
 
-@st.cache_data(ttl=300)
+@st.cache_data(ttl=60)
 def scan_repo():
     found, allf = {"card": [], "qrph": []}, []
     for d in SCAN_DIRS:
@@ -290,10 +293,12 @@ def pie(d, value_col, title, names="INDUSTRY"):
 def fmt_php(x):
     if pd.isna(x):
         return "-"
+    sign = "-" if x < 0 else ""
+    x = abs(x)
     for div, s in [(1e9, "B"), (1e6, "M"), (1e3, "K")]:
-        if abs(x) >= div:
-            return f"₱{x/div:,.2f}{s}"
-    return f"₱{x:,.0f}"
+        if x >= div:
+            return f"{sign}₱{x/div:,.2f}{s}"
+    return f"{sign}₱{x:,.0f}"
 
 
 def fmt_num(x):
@@ -464,8 +469,12 @@ st.sidebar.title("Settings")
 if PROFIT_APP_URL:
     st.sidebar.markdown(f"[📈 Open the Profitability Map app]({PROFIT_APP_URL})")
 uploads = st.sidebar.file_uploader(
-    "Upload data files – Card MIS CSV and/or QRPH sheet (auto-detected)",
+    "Upload data files – Card MIS CSV and/or QRPH sheet (auto-detected; overrides repo files)",
     type=["csv", "xlsx"], accept_multiple_files=True, key="uploads")
+if st.sidebar.button("Re-scan repo files / reload data"):
+    st.cache_data.clear()
+    st.cache_resource.clear()
+    st.rerun()
 files = [(u.name, u) for u in uploads] if uploads else []
 up_kinds = set()
 for u in uploads or []:
@@ -487,16 +496,13 @@ if "qrph" not in up_kinds and repo_found["qrph"]:
 with st.sidebar.expander("Repo files detected", expanded=not repo_found["card"] or not repo_found["qrph"]):
     for p, k, hdr, has_dt in repo_found.get("_all", []):
         if k:
+            upd = pd.Timestamp(os.path.getmtime(p), unit="s").strftime("%Y-%m-%d %H:%M")
             st.caption(f"✅ `{p}` → {k}" + (f" · {DATE_COL} ✔" if k == "card" and has_dt else
-                                            f" · no {DATE_COL}" if k == "card" else ""))
+                                            f" · no {DATE_COL}" if k == "card" else "") + f" · updated {upd} UTC")
         else:
             st.caption(f"⚠️ `{p}` → not recognised. Header read: `{', '.join(hdr) or '(empty)'}`")
     if not repo_found.get("_all"):
         st.caption("No .csv / .xlsx found in " + ", ".join(SCAN_DIRS))
-    if st.button("Re-scan repo files"):
-        scan_repo.clear()
-        load_sources.clear()
-        st.rerun()
 if not files:
     st.info("Upload the Card MIS CSV and/or the QRPH sheet in the sidebar.")
     st.stop()
@@ -512,6 +518,10 @@ if not HAS_CARD:
     st.sidebar.warning("No Card MIS loaded – card sections will be empty.")
 if not HAS_QR:
     st.sidebar.warning("No QRPH sheet loaded – QRPH figures will be empty.")
+if HAS_CARD:
+    st.sidebar.caption(f"Card months: {card_raw.YEAR_MONTH.min()} → {card_raw.YEAR_MONTH.max()}")
+if HAS_QR:
+    st.sidebar.caption(f"QRPH months: {qr.YEAR_MONTH.min()} → {qr.YEAR_MONTH.max()}")
 
 
 def data_max_tran_date(d, ym):
@@ -663,27 +673,23 @@ def full_compare(d, by):
 
 
 # ================================================================ ACTIVE MERCHANT / SUB-MERCHANT COUNTS
-# "Active" = net volume > 0 in the period. Merchant = PF_DM_NAME (PF or direct merchant);
-# sub-merchant = PF_DM_NAME + MERCHANT_NAME_ORIG (for DMs this is the outlet / store name).
 COUNT_KEYS = {"Merchants / PFs": ["PF_DM_NAME"], "Sub-merchants": ["PF_DM_NAME", SUB_COL]}
 
 
-def active_set(d, keys, months):
-    """Set of key-tuples with net volume > 0 summed over `months`."""
-    s = d[d.YEAR_MONTH.isin(months)].groupby(keys, dropna=False).TOTAL_VOLUME.sum()
+def active_set(d, keys, months_):
+    s = d[d.YEAR_MONTH.isin(months_)].groupby(keys, dropna=False).TOTAL_VOLUME.sum()
     return set(s[s > 0].index)
 
 
 def count_metrics(d, keys):
-    """Active counts: current month, prev month, same month LY, YTD CY/LY + new / lost vs same month LY."""
     ytd_cy = [m for m in months if m[:4] == str(CY) and int(m[5:7]) <= END_MM]
     ytd_ly = [m for m in months if m[:4] == str(LY) and int(m[5:7]) <= END_MM]
     s = {"CUR": active_set(d, keys, [cur_m]), "PM": active_set(d, keys, [mom_m]),
          "LYM": active_set(d, keys, [yoy_m]), "YTD": active_set(d, keys, ytd_cy),
          "YTDLY": active_set(d, keys, ytd_ly)}
     n = {k: len(v) for k, v in s.items()}
-    n["NEW_YOY"] = len(s["CUR"] - s["LYM"])            # active now, not active same month LY
-    n["LOST_YOY"] = len(s["LYM"] - s["CUR"])           # active same month LY, not active now
+    n["NEW_YOY"] = len(s["CUR"] - s["LYM"])
+    n["LOST_YOY"] = len(s["LYM"] - s["CUR"])
     n["NEW_YTD"] = len(s["YTD"] - s["YTDLY"])
     n["LOST_YTD"] = len(s["YTDLY"] - s["YTD"])
     n["HAS_LY"] = bool(ytd_ly)
@@ -697,7 +703,6 @@ def _dc(a, b):
 
 
 def count_cards(d, title=None, which=("Merchants / PFs", "Sub-merchants")):
-    """Two rows of KPI cards (merchants, sub-merchants): month MoM/YoY, YTD YoY, new vs lost YoY."""
     if title:
         st.markdown(f"**{title}**")
     for lbl in which:
@@ -718,7 +723,6 @@ def count_cards(d, title=None, which=("Merchants / PFs", "Sub-merchants")):
 
 
 def count_trend(d, keys, by=None):
-    """Monthly active counts (optionally split by `by`, e.g. PF_DM_TAG)."""
     grp = ["YEAR_MONTH"] + ([by] if by else []) + keys
     s = d[d.YEAR_MONTH <= cur_m].groupby(grp, dropna=False).TOTAL_VOLUME.sum().reset_index()
     s = s[s.TOTAL_VOLUME > 0]
@@ -731,7 +735,6 @@ def count_trend(d, keys, by=None):
 
 
 def count_table(d, by):
-    """Active merchant / sub-merchant counts per group (e.g. PF_DM_TAG or INDUSTRY): month, PM, LY, YTD, YTD LY."""
     rows = []
     for g, dg in d.groupby(by, dropna=False):
         r = {by: g}
@@ -750,8 +753,6 @@ def count_table(d, by):
 
 
 def yoy_treemap(d, root_label, title):
-    """PF → MID → sub-merchant treemap. Size = YTD CY volume. Colour = YTD volume YoY computed AT EACH NODE
-    from summed volumes (Σ CY ÷ Σ LY − 1) – the same formula as the KPI cards. Grey = new / n.m."""
     lv0 = ytd_compare(d.assign(_ROOT=root_label), "_ROOT")
     lv1 = ytd_compare(d, MID_COL)
     lv2 = ytd_compare(d, [MID_COL, SUB_COL])
@@ -959,7 +960,6 @@ FULL_COLS = {
 
 
 def add_sub_counts(t, d, by):
-    """Add active sub-merchant counts (same month LY, YTD CY / LY) per row of a full_compare table."""
     by = by if isinstance(by, list) else [by]
     keys = by + ([SUB_COL] if SUB_COL not in by else [])
     ytd_cy = [m for m in months if m[:4] == str(CY) and int(m[5:7]) <= END_MM]
@@ -1029,13 +1029,13 @@ def ytd_vs_ly_bar(t, key, title, top=15):
 
 
 def count_trend_chart(d, title, by=None, cmap=None):
-    """Two charts: active merchants and active sub-merchants per month (latest month marked MTD)."""
     c1, c2 = st.columns(2)
     for col, (lbl, keys) in zip((c1, c2), COUNT_KEYS.items()):
         t = count_trend(d, keys, by)
         t = t[t.YEAR.isin(sorted(t.YEAR.unique())[-2:])]
         fig = px.bar(t, x="LABEL", y="ACTIVE", color=by, barmode="group" if by else "relative",
-                     color_discrete_map=cmap or {}, title=f"{title} – active {'merchants / PFs' if lbl.startswith('Merchants') else 'sub-merchants'} per month",
+                     color_discrete_map=cmap or {},
+                     title=f"{title} – active {'merchants / PFs' if lbl.startswith('Merchants') else 'sub-merchants'} per month",
                      text="ACTIVE", labels={"ACTIVE": "Active", "LABEL": ""})
         if not by:
             fig.update_traces(marker_color=["#1F4E79" if "(MTD)" not in x else RR_COLOR for x in t.LABEL])
@@ -1256,7 +1256,6 @@ if PAGE == PAGES[4] and need_card():
                     .update_xaxes(tickformat=".0%").update_yaxes(autorange="reversed")
                     .update_layout(height=max(400, 35 * top_n)), width="stretch")
     show_table(mer.assign(**{"Vol Share": mer.VOL_SHARE}), ["PF_DM_NAME", "Vol Share"])
-
     if seg3 == "Payment Facilitator":
         st.divider()
         if st.toggle("Show sub-merchants under each Payment Facilitator (MERCHANT_NAME_ORIG)", value=False,
@@ -1283,7 +1282,6 @@ if PAGE == PAGES[4] and need_card():
                                        horizontal=True, height=max(450, 28 * len(sb))), width="stretch")
                 show_table(subt.assign(**{"Vol Share": subt["Share of PF"]}), ["PF_DM_NAME", SUB_COL, "Vol Share"])
                 st.caption("'Vol Share' here = share of the sub-merchant within its PF.")
-
     st.divider()
     st.subheader("Merchant drill-down")
     cA, cB = st.columns(2)
@@ -1347,7 +1345,6 @@ if PAGE == PAGES[5] and need_card():
         allpf = add_sub_counts(allpf, dpf, "PF_DM_NAME")
         allpf["YTD Share"] = allpf.YTD__VOLUME / allpf.YTD__VOLUME.sum()
         show_full(allpf, "PF_DM_NAME", extra=["YTD Share"], height=380)
-
         st.divider()
         pf = st.selectbox("Select Payment Facilitator", allpf.PF_DM_NAME.dropna().tolist(), key="pf_pick")
         dp = dpf[dpf.PF_DM_NAME == pf]
@@ -1379,7 +1376,6 @@ if PAGE == PAGES[5] and need_card():
                                   color="YEAR", order=ORDER_M), width="stretch")
         st.markdown(f"#### ② {pf} – Month on month: {cur_m}{RR_TAG} vs {mom_m}")
         kpi_row(period_table(dp.assign(ALL=pf), "ALL"))
-
         st.markdown(f"#### ③ MIDs under {pf}")
         mids = full_compare(dp, MID_COL).sort_values("YTD__VOLUME", ascending=False)
         mids = add_sub_counts(mids, dp, MID_COL)
@@ -1398,7 +1394,6 @@ if PAGE == PAGES[5] and need_card():
         c1.plotly_chart(bar_rr(tm, "LABEL", "VOLUME", f"{pf} – Monthly Volume by MID (top {MID_TOP_N})",
                                color="MID_GRP"), width="stretch")
         c2.plotly_chart(ytd_vs_ly_bar(mids, MID_COL, f"{pf} – YTD {CY} vs YTD {LY} by MID"), width="stretch")
-
         st.markdown("#### ④ Sub-merchants under each MID")
         cA, cB = st.columns([2, 1])
         mid_idx = mids.set_index(MID_COL)
