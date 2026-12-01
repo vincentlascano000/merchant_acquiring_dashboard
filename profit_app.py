@@ -629,51 +629,92 @@ if SEC == SECTIONS[1]:
     g["CHANGED"] = sel & (g.NEW_MDR.round(8) != g.WTD_MDR.round(8))
     g["UP"] = g.NEW_MDR > g.WTD_MDR + 1e-10
     g["NEW_VOL"] = np.where(g.UP, g.VOLUME * (1 - attr), g.VOLUME)
-    g["NEW_CONTRIB"] = (g.NEW_MDR - g.WTD_IC - EXP / 1e4) * g.NEW_VOL
+    g["NEW_NET"] = (g.NEW_MDR - g.WTD_IC) * g.NEW_VOL                    # net of interchange only
+    g["NEW_CONTRIB"] = g.NEW_NET - g.NEW_VOL * EXP / 1e4                   # net of interchange AND expense
+    g["DELTA_NET"] = g.NEW_NET - g.NET_REV
     g["DELTA"] = g.NEW_CONTRIB - g.CONTRIB
     ch = g[g.CHANGED]
-    cur_tot, new_tot = g.CONTRIB.sum(), g.NEW_CONTRIB.sum()
+    SHOW_EXP = EXP > 0
     if ch.empty:
         st.info("No entities are repriced with these settings.")
     else:
-        full = ((ch.NEW_MDR - ch.WTD_IC - EXP / 1e4) * ch.VOLUME).sum()
-        full = 0.0 if abs(full) < 1 else full
-        cur_ch = ch.CONTRIB.sum()
-        be_txt = ("n/a – new price only breaks even (or below)" if full <= 0 else
-                  "any – group earns ≤ 0 today" if cur_ch <= 0 else f"{max(0.0, 1 - cur_ch / full):.1%}")
-        c = st.columns(5)
+        def _be(cur_grp, full_grp):
+            full_grp = 0.0 if abs(full_grp) < 1 else full_grp
+            if full_grp <= 0:
+                return "n/a – new price only breaks even (or below)"
+            if cur_grp <= 0:
+                return "any – group earns ≤ 0 today"
+            return f"{max(0.0, 1 - cur_grp / full_grp):.1%}"
+
+        be_net = _be(ch.NET_REV.sum(), ((ch.NEW_MDR - ch.WTD_IC) * ch.VOLUME).sum())
+        be_con = _be(ch.CONTRIB.sum(), ((ch.NEW_MDR - ch.WTD_IC - EXP / 1e4) * ch.VOLUME).sum())
+        c = st.columns(3)
         c[0].metric("Entities repriced", f"{len(ch):,} of {len(g):,}",
                     f"{ch.VOLUME.sum() / tot_v:.1%} of volume", delta_color="off")
-        c[1].metric(f"Contribution – current ({PER_LBL})", fmt_php(cur_tot),
-                    f"{cur_tot / tot_v * 1e4:+.1f} bps after {EXP:.0f} bps expense", delta_color="off")
-        c[2].metric("Contribution – simulated", fmt_php(new_tot), f"{fmt_delta(new_tot - cur_tot)} vs current")
-        c[3].metric("Annualised change", fmt_delta((new_tot - cur_tot) * ANN), f"×{ANN:.2f} of period",
-                    delta_color="off")
-        c[4].metric("Break-even volume loss", be_txt, "above this, repricing loses money", delta_color="off")
+        c[1].metric("Break-even volume loss – net of interchange", be_net,
+                    "above this, net MDR revenue falls", delta_color="off")
+        if SHOW_EXP:
+            c[2].metric(f"Break-even volume loss – net of {EXP:.0f} bps expense", be_con,
+                        "above this, contribution falls", delta_color="off")
+
+        measures = [("Net of interchange (net MDR revenue)", "NET_REV", "NEW_NET", "bps of volume (MDR − IC)", 0.0)]
+        if SHOW_EXP:
+            measures.append((f"Net of interchange + {EXP:.0f} bps expense (contribution)", "CONTRIB",
+                             "NEW_CONTRIB", f"bps after {EXP:.0f} bps expense", EXP))
+        for title, cur_col, new_col, bps_lbl, _ in measures:
+            cur_v, new_v = g[cur_col].sum(), g[new_col].sum()
+            st.markdown(f"**{title}**")
+            c = st.columns(3)
+            c[0].metric(f"Current ({PER_LBL})", fmt_php(cur_v), f"{cur_v / tot_v * 1e4:+.1f} {bps_lbl}",
+                        delta_color="off")
+            c[1].metric("Simulated", fmt_php(new_v), f"{fmt_delta(new_v - cur_v)} vs current")
+            c[2].metric("Annualised change", fmt_delta((new_v - cur_v) * ANN), f"×{ANN:.2f} of period",
+                        delta_color="off")
+
+        # ---- sensitivity: one chart per measure (own y-axis – they sit far apart in ₱)
         xs = np.linspace(0, 0.6, 61)
-        base_unch = g.loc[~g.UP, "NEW_CONTRIB"].sum()
-        up = g[g.UP]
-        up_unit = (up.NEW_MDR - up.WTD_IC - EXP / 1e4) * up.VOLUME
-        sens = pd.DataFrame({"Volume lost": xs, "Contribution": [base_unch + (up_unit * (1 - a)).sum() for a in xs]})
-        f1 = px.line(sens, x="Volume lost", y="Contribution", title="Sensitivity – contribution vs volume lost")
-        f1.add_hline(y=cur_tot, line_dash="dash", line_color="grey", annotation_text="current")
-        f1.add_vline(x=attr, line_dash="dot", line_color=RR_COLOR, annotation_text="assumed")
-        c1, c2 = st.columns(2)
-        c1.plotly_chart(f1.update_xaxes(tickformat=".0%").update_layout(height=420), width="stretch")
+        up, dn = g[g.UP], g[~g.UP]
+        sens_cols = st.columns(len(measures))
+        for col, (title, cur_col, new_col, _, exp_bps) in zip(sens_cols, measures):
+            unit = (up.NEW_MDR - up.WTD_IC - exp_bps / 1e4) * up.VOLUME
+            base = ((dn.NEW_MDR - dn.WTD_IC - exp_bps / 1e4) * dn.VOLUME).sum()
+            ys = [base + (unit * (1 - a)).sum() for a in xs]
+            cur_v = g[cur_col].sum()
+            f1 = px.line(pd.DataFrame({"Volume lost": xs, "₱": ys}), x="Volume lost", y="₱",
+                         title=f"Sensitivity – {title.split(' (')[0].lower()}")
+            f1.update_traces(line_color="#1F4E79" if exp_bps == 0 else "#2E8B57", line_width=3)
+            f1.add_hline(y=cur_v, line_dash="dash", line_color="grey", annotation_text=f"current {fmt_php(cur_v)}")
+            f1.add_vline(x=attr, line_dash="dot", line_color=RR_COLOR, annotation_text=f"assumed {attr:.0%}")
+            col.plotly_chart(f1.update_xaxes(tickformat=".0%").update_layout(height=400, yaxis_title=None),
+                             width="stretch")
+        if SHOW_EXP:
+            st.caption("Two charts because the measures sit far apart in ₱ (expense is ~"
+                       f"{fmt_php(g.VOLUME.sum() * EXP / 1e4)} for the period). Lost volume removes its interchange "
+                       "in both, and also its expense in the contribution chart – so contribution falls more slowly "
+                       "(or even rises) when loss-making volume leaves.")
+
         top = ch.reindex(ch.DELTA.abs().sort_values(ascending=False).index).head(15).sort_values("DELTA")
-        c2.plotly_chart(px.bar(top, x="DELTA", y="NAME", orientation="h", title="Largest changes (₱, period)",
+        st.plotly_chart(px.bar(top, x="DELTA", y="NAME", orientation="h",
+                               title=f"Largest changes in {'contribution' if SHOW_EXP else 'net MDR revenue'} "
+                                     "(₱, period)",
                                color=(top.DELTA >= 0).map({True: "Gain", False: "Loss"}),
                                color_discrete_map={"Gain": "#2E8B57", "Loss": "#C0392B"})
                         .update_layout(height=420, showlegend=False).update_yaxes(type="category", title=None),
                         width="stretch")
         tbl = ch.sort_values("DELTA", ascending=False)[
-            ["NAME", "INDUSTRY", "VOLUME", "NEW_VOL", "WTD_IC", "WTD_MDR", "NEW_MDR", "MARGIN_BPS", "CONTRIB",
-             "NEW_CONTRIB", "DELTA"]].copy()
-        tbl.insert(8, "NEW_BPS", (tbl.NEW_MDR - tbl.WTD_IC) * 1e4 - EXP)
+            ["NAME", "INDUSTRY", "VOLUME", "NEW_VOL", "WTD_IC", "WTD_MDR", "NEW_MDR", "NET_REV", "NEW_NET",
+             "DELTA_NET", "MARGIN_BPS", "CONTRIB", "NEW_CONTRIB", "DELTA"]].copy()
+        tbl.insert(11, "NEW_BPS", (tbl.NEW_MDR - tbl.WTD_IC) * 1e4 - EXP)
         tbl["ANN_DELTA"] = tbl.DELTA * ANN
         tbl.columns = ["Name", "Main industry", "Volume", "Retained volume", "Wtd IC", "Current MDR", "New MDR",
-                       "Current margin (bps)", "New margin (bps)", "Current contribution", "New contribution",
-                       "Δ (period)", "Δ (annualised)"]
+                       "Net MDR rev – current", "Net MDR rev – new", "Δ net MDR rev",
+                       "Margin after expense – current (bps)", "Margin after expense – new (bps)",
+                       "Contribution – current", "Contribution – new", "Δ contribution (period)",
+                       "Δ contribution (annualised)"]
+        if not SHOW_EXP:
+            tbl = tbl.drop(columns=["Margin after expense – current (bps)", "Margin after expense – new (bps)",
+                                    "Contribution – current", "Contribution – new", "Δ contribution (period)",
+                                    "Δ contribution (annualised)"])
         money_table(tbl, {c_: ("{:.2%}" if c_ in ("Wtd IC", "Current MDR", "New MDR") else
                                "{:+.1f}" if "bps" in c_ else "{:+,.0f}" if c_.startswith("Δ") else "{:,.0f}")
                           for c_ in tbl.columns if c_ not in ("Name", "Main industry")}, height=380)
