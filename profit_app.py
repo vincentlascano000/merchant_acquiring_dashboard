@@ -7,9 +7,11 @@ Economics (per merchant / MID / sub-merchant, actual volumes):
   Gross MDR revenue  = Σ(MDR × volume)
   Interchange        = Σ(interchange rate × volume)
   Net MDR revenue    = Gross MDR revenue − Interchange
-  Simulated expense  = volume × OPEX_BPS / 10,000      (sidebar estimate; 0 = ignore)
+  Simulated expense  = volume × expense bps / 10,000      (sidebar; 0 = ignore)
   Contribution       = Net MDR revenue − Simulated expense
-Sections (only the selected one is computed): ① Profitability Map  ② Repricing Simulator  ③ Minimum MDR Floor
+Sections (only the selected one is computed):
+  ① Profitability Map
+  ② Floor & Repricing – minimum MDR floor first, then a repricing simulator (default action = raise to that floor)
 """
 import calendar
 import os
@@ -48,7 +50,6 @@ SEPS = [",", ";", "\t", "|"]
 KEEP_COLS = set(CARD_REQUIRED + [DATE_COL, SUB_COL, "CARD_ACCEPTOR_ID", "MCC"])
 AGG_KEYS = ["YEAR_MONTH", "PF_DM_TAG", "PF_DM_NAME", SUB_COL, MID_COL, "INDUSTRY", "MCC", "TRXN_CODE"]
 MAIN_APP_URL = ""          # optional: paste the main dashboard URL to show a link back in the sidebar
-DEFAULT_FLOOR_OPEX = 80.0  # pre-filled expense (bps) in the floor section when the sidebar expense is 0
 QUAD_COLORS = {"① Protect – high volume, above hurdle": "#2E8B57",
                "② Fix – high volume, below hurdle": "#C0392B",
                "③ Grow – low volume, above hurdle": "#2F80ED",
@@ -203,6 +204,8 @@ def prev_month(ym, n=1):
 def fmt_php(x):
     if pd.isna(x):
         return "-"
+    if abs(x) < 0.5:
+        return "₱0"
     for div, s in [(1e9, "B"), (1e6, "M"), (1e3, "K")]:
         if abs(x) >= div:
             return f"₱{x/div:,.2f}{s}"
@@ -231,7 +234,7 @@ def _main_attr(d, keys, col):
     return t[keys + [col]]
 
 
-def profit_table(d, keys):
+def profit_table(d, keys, opex_bps):
     keys = keys if isinstance(keys, list) else [keys]
     g = d.groupby(keys, dropna=False).agg(
         VOLUME=("TOTAL_VOLUME", "sum"), TXN_COUNT=("TOTAL_COUNT", "sum"),
@@ -241,7 +244,7 @@ def profit_table(d, keys):
     if g.empty:
         return g
     g["NET_REV"] = g.MDR_REV - g.IC_COST
-    g["OPEX"] = g.VOLUME * OPEX_BPS / 1e4
+    g["OPEX"] = g.VOLUME * opex_bps / 1e4
     g["CONTRIB"] = g.NET_REV - g.OPEX
     g["WTD_MDR"] = g.MDR_REV / g.VOLUME
     g["WTD_IC"] = g.IC_COST / g.VOLUME
@@ -342,15 +345,14 @@ st.sidebar.subheader("Simulated expense")
 OPEX_BPS = st.sidebar.number_input(
     "Simulated operating expense (bps of volume)", min_value=0.0, value=0.0, step=5.0, key="opex_bps",
     help="Estimated non-interchange cost per ₱ of volume – processing / Hitachi, scheme & license fees, txn and MID "
-         "costs, people. Applied to the map and the simulator. 0 = interchange only.")
+         "costs, people. Used by every section. 0 = interchange only.")
 HAS_OPEX = OPEX_BPS > 0
-st.sidebar.caption(f"Map & simulator margin = MDR − interchange − **{OPEX_BPS:.0f} bps**" if HAS_OPEX
-                   else "Map & simulator margin = MDR − interchange (no expense applied). "
-                        "The floor section has its own expense toggle.")
+st.sidebar.caption(f"Margin = MDR − interchange − **{OPEX_BPS:.0f} bps** expense" if HAS_OPEX
+                   else "Margin = MDR − interchange (no expense applied)")
 REV_LBL = "Contribution (after expense)" if HAS_OPEX else "Net MDR revenue"
 MRG_LBL = "Margin after expense (bps)" if HAS_OPEX else "Net MDR margin (bps)"
 
-SECTIONS = ["① Profitability Map", "② Repricing Simulator", "③ Minimum MDR Floor"]
+SECTIONS = ["① Profitability Map", "② Floor & Repricing"]
 st.title("Merchant Acquiring – Profitability")
 SEC = st.radio("Section", SECTIONS, horizontal=True, key="sec", label_visibility="collapsed")
 st.caption(
@@ -366,7 +368,7 @@ if SEC == SECTIONS[0]:
     hurdle = cB.number_input(f"Hurdle – {MRG_LBL.lower()}", value=0.0, step=5.0, key="prof_hurdle")
     rows = []
     for s in ["Direct Merchant", "Payment Facilitator"]:
-        g = profit_table(dper[dper.PF_DM_TAG == s], "PF_DM_NAME")
+        g = profit_table(dper[dper.PF_DM_TAG == s], "PF_DM_NAME", OPEX_BPS)
         if g.empty:
             continue
         below = g.MARGIN_BPS < hurdle
@@ -388,12 +390,12 @@ if SEC == SECTIONS[0]:
                            "Margin after expense (bps)": "{:+.1f}", "Vol share below hurdle": "{:.1%}"})
     st.divider()
     seg_p, keys, dseg = seg_level_picker("map")
-    g = profit_table(dseg, keys)
+    g = profit_table(dseg, keys, OPEX_BPS)
     if g.empty:
         st.info("No volume for this segment / period.")
     else:
         g, vol_cut = assign_quadrants(g, pareto, hurdle)
-        g["REQ_MDR"] = g.WTD_IC + (OPEX_BPS + hurdle) / 1e4          # MDR needed to reach the hurdle
+        g["REQ_MDR"] = g.WTD_IC + (OPEX_BPS + hurdle) / 1e4
         tot_v, tot_n, tot_c = g.VOLUME.sum(), g.NET_REV.sum(), g.CONTRIB.sum()
         below = g.MARGIN_BPS < hurdle
         c = st.columns(5)
@@ -439,170 +441,90 @@ if SEC == SECTIONS[0]:
                           "Simulated expense": "{:,.0f}", "Contribution": "{:,.0f}"}, height=380)
         st.caption(f"**MDR needed for hurdle** = interchange + {OPEX_BPS:.0f} bps expense + {hurdle:+.0f} bps hurdle.")
 
-# ================================================================ ② REPRICING SIMULATOR
+# ================================================================ ② FLOOR & REPRICING
 if SEC == SECTIONS[1]:
-    st.caption(f"New {REV_LBL.lower()} = (new MDR − weighted interchange − {OPEX_BPS:.0f} bps expense) × retained "
-               "volume. Expense moves with volume. Interchange rates unchanged.")
-    seg_s, keys, dseg = seg_level_picker("sim", allow_all=True)
-    g = profit_table(dseg, keys)
-    if g.empty:
-        st.info("No volume for this segment / period.")
-        st.stop()
-    g, _ = assign_quadrants(g, 80, 0.0)
-    st.markdown("##### 1 · Who to reprice")
-    cA, cB = st.columns([1.2, 2.8])
-    mode = cA.radio("Select by", ["Margin below threshold", "Industry", "Quadrant", "Specific names",
-                                  "Everyone in segment"], key="sim_mode")
-    if mode == "Margin below threshold":
-        thr = cB.number_input(f"Reprice entities with {MRG_LBL.lower()} below", value=0.0, step=5.0, key="sim_thr")
-        sel = g.MARGIN_BPS < thr
-    elif mode == "Industry":
-        sel = g.INDUSTRY.isin(cB.multiselect("Industries", sorted(g.INDUSTRY.dropna().unique()), key="sim_ind"))
-    elif mode == "Quadrant":
-        sel = g.QUADRANT.isin(cB.multiselect("Quadrants (80% volume cut-off, 0 bps hurdle)", list(QUAD_COLORS),
-                                             default=[list(QUAD_COLORS)[1]], key="sim_quad"))
-    elif mode == "Specific names":
-        sel = g.NAME.isin(cB.multiselect("Entities", g.sort_values("VOLUME", ascending=False).NAME.tolist(),
-                                         key="sim_names"))
-    else:
-        sel = pd.Series(True, index=g.index)
-    min_vol = cB.number_input("…and with period volume of at least (₱)", value=0.0, step=100000.0, key="sim_minvol")
-    sel &= g.VOLUME >= min_vol
-    st.markdown("##### 2 · Pricing action")
-    cA, cB, cC = st.columns([1.6, 1.2, 1.2])
-    action = cA.radio("Action", ["Add bps to current MDR", "Set MDR to a fixed rate",
-                                 "Raise to floor (interchange + expense + margin)"], key="sim_act")
-    if action == "Add bps to current MDR":
-        x = cB.number_input("Increase (bps)", value=10.0, step=5.0, key="sim_add")
-        new = g.WTD_MDR + x / 1e4
-    elif action == "Set MDR to a fixed rate":
-        x = cB.number_input("New MDR (%)", value=2.00, step=0.05, format="%.2f", key="sim_set")
-        new = pd.Series(x / 100, index=g.index)
-    else:
-        x = cB.number_input("Required margin after interchange + expense (bps)", value=10.0, step=5.0, key="sim_spread")
-        new = np.maximum(g.WTD_MDR, g.WTD_IC + (OPEX_BPS + x) / 1e4)
-    attr = cC.slider("Volume lost from merchants whose MDR rises (%)", 0, 60, 10, key="sim_attr") / 100
-    g["NEW_MDR"] = np.where(sel, new, g.WTD_MDR)
-    g["CHANGED"] = sel & (g.NEW_MDR.round(8) != g.WTD_MDR.round(8))
-    g["UP"] = g.NEW_MDR > g.WTD_MDR + 1e-10
-    g["NEW_VOL"] = np.where(g.UP, g.VOLUME * (1 - attr), g.VOLUME)
-    g["NEW_CONTRIB"] = (g.NEW_MDR - g.WTD_IC - OPEX_BPS / 1e4) * g.NEW_VOL
-    g["DELTA"] = g.NEW_CONTRIB - g.CONTRIB
-    ch = g[g.CHANGED]
-    cur_tot, new_tot = g.CONTRIB.sum(), g.NEW_CONTRIB.sum()
-    st.markdown("##### 3 · Result")
-    if ch.empty:
-        st.info("No entities are repriced with these settings.")
-    else:
-        full = ((ch.NEW_MDR - ch.WTD_IC - OPEX_BPS / 1e4) * ch.VOLUME).sum()
-        cur_ch = ch.CONTRIB.sum()
-        be_txt = ("n/a – new price still below interchange + expense" if full <= 0 else
-                  "any – group earns ≤ 0 today" if cur_ch <= 0 else f"{max(0.0, 1 - cur_ch / full):.1%}")
-        c = st.columns(5)
-        c[0].metric("Entities repriced", f"{len(ch):,} of {len(g):,}",
-                    f"{ch.VOLUME.sum() / g.VOLUME.sum():.1%} of volume", delta_color="off")
-        c[1].metric(f"{REV_LBL} – current ({PER_LBL})", fmt_php(cur_tot),
-                    f"{cur_tot / g.VOLUME.sum() * 1e4:+.1f} bps", delta_color="off")
-        c[2].metric(f"{REV_LBL} – simulated", fmt_php(new_tot), fmt_php(new_tot - cur_tot))
-        c[3].metric("Annualised uplift", fmt_php((new_tot - cur_tot) * ANN), f"×{ANN:.2f} of period", delta_color="off")
-        c[4].metric("Break-even volume loss", be_txt, "above this, repricing loses money", delta_color="off")
-        xs = np.linspace(0, 0.6, 61)
-        base_unch = g.loc[~g.UP, "NEW_CONTRIB"].sum()
-        up = g[g.UP]
-        up_unit = (up.NEW_MDR - up.WTD_IC - OPEX_BPS / 1e4) * up.VOLUME
-        sens = pd.DataFrame({"Volume lost": xs, REV_LBL: [base_unch + (up_unit * (1 - a)).sum() for a in xs]})
-        f1 = px.line(sens, x="Volume lost", y=REV_LBL, title=f"Sensitivity – {REV_LBL.lower()} vs volume lost")
-        f1.add_hline(y=cur_tot, line_dash="dash", line_color="grey", annotation_text="current")
-        f1.add_vline(x=attr, line_dash="dot", line_color=RR_COLOR, annotation_text="assumed")
-        c1, c2 = st.columns(2)
-        c1.plotly_chart(f1.update_xaxes(tickformat=".0%").update_layout(height=430), width="stretch")
-        top = ch.reindex(ch.DELTA.abs().sort_values(ascending=False).index).head(15).sort_values("DELTA")
-        c2.plotly_chart(px.bar(top, x="DELTA", y="NAME", orientation="h", title="Largest changes (₱, period)",
-                               color=(top.DELTA >= 0).map({True: "Gain", False: "Loss"}),
-                               color_discrete_map={"Gain": "#2E8B57", "Loss": "#C0392B"})
-                        .update_layout(height=430, showlegend=False).update_yaxes(type="category", title=None),
-                        width="stretch")
-        tbl = ch.sort_values("DELTA", ascending=False)[
-            ["NAME", "INDUSTRY", "VOLUME", "NEW_VOL", "WTD_IC", "WTD_MDR", "NEW_MDR", "MARGIN_BPS", "CONTRIB",
-             "NEW_CONTRIB", "DELTA"]].copy()
-        tbl.insert(8, "NEW_BPS", (tbl.NEW_MDR - tbl.WTD_IC) * 1e4 - OPEX_BPS)
-        tbl["ANN_DELTA"] = tbl.DELTA * ANN
-        tbl.columns = ["Name", "Main industry", "Volume", "Retained volume", "Wtd IC", "Current MDR", "New MDR",
-                       "Current margin (bps)", "New margin (bps)", "Current contribution", "New contribution",
-                       "Δ (period)", "Δ (annualised)"]
-        money_table(tbl, {c_: ("{:.2%}" if c_ in ("Wtd IC", "Current MDR", "New MDR") else
-                               "{:+.1f}" if "bps" in c_ else "{:+,.0f}" if c_.startswith("Δ") else "{:,.0f}")
-                          for c_ in tbl.columns if c_ not in ("Name", "Main industry")}, height=400)
-        st.download_button("Download repricing scenario (CSV)", tbl.to_csv(index=False).encode(),
-                           file_name=f"repricing_{PER_LBL.replace(' ', '_')}.csv", key="sim_dl")
+    st.caption("**Part A – Floor:** the minimum MDR each merchant should be on. **Part B – Repricing:** test moving "
+               "merchants to that floor (or any other price) and the effect of losing volume. "
+               "Both parts use the same segment, level, period and expense.")
+    seg_f, keys, dseg = seg_level_picker("fr", allow_all=True)
 
-# ================================================================ ③ MINIMUM MDR FLOOR
-if SEC == SECTIONS[2]:
-    st.caption("Floor MDR for each merchant = **its weighted interchange + required spread "
-               "(+ simulated expense, if ticked) (+ per-transaction cost ÷ its average ticket)**. "
-               "The **Floor MDR** column is the repriced MDR to quote.")
-    seg_f, keys, dseg = seg_level_picker("floor", allow_all=True)
-    cA, cB, cC = st.columns(3)
-    spread = cA.number_input("Required spread over interchange (bps)", value=30.0, step=5.0, key="fl_spread")
-    ptx = cB.number_input("Per-transaction cost to recover (₱, optional)", value=0.0, step=0.5, key="fl_ptx")
-    grp = cC.radio("Summarise floor by", ["INDUSTRY", "MCC", "TICKET_BAND"], horizontal=True, key="fl_grp",
-                   format_func={"INDUSTRY": "Industry", "MCC": "MCC", "TICKET_BAND": "Ticket size band"}.get)
-    # ---- expense toggle: always clickable; expense value editable here (pre-filled from sidebar or default)
-    cA, cB, _ = st.columns(3)
-    inc_exp = cA.checkbox("Include simulated expense in the floor", value=HAS_OPEX, key="fl_inc_exp")
-    fl_opex = cB.number_input("Simulated expense to include (bps of volume)", min_value=0.0, step=5.0,
-                              value=float(OPEX_BPS if HAS_OPEX else DEFAULT_FLOOR_OPEX),
-                              disabled=not inc_exp, key=f"fl_opex_{OPEX_BPS}",
-                              help="Pre-filled from the sidebar expense (or 80 bps if the sidebar is 0). "
-                                   "Change it here to test a different expense for the floor only.")
-    EXP_FLOOR = fl_opex if inc_exp else 0.0
-    g = profit_table(dseg, keys)
+    # ---------- shared floor inputs
+    cA, cB, cC, cD = st.columns(4)
+    inc_exp = cA.checkbox("Include simulated expense", value=True, key="fr_inc_exp",
+                          help="Ticked = floor and contribution include the expense below.")
+    exp_bps = cB.number_input("Simulated expense (bps of volume)", min_value=0.0, step=5.0,
+                              value=float(OPEX_BPS if HAS_OPEX else 80.0), disabled=not inc_exp,
+                              key=f"fr_exp_{OPEX_BPS}",
+                              help="Pre-filled from the sidebar (80 bps if the sidebar is 0).")
+    spread = cC.number_input("Required margin after expense (bps)", value=0.0, step=5.0, key="fr_spread",
+                             help="Extra margin on top of interchange + expense. 0 = break-even.")
+    ptx = cD.number_input("Per-transaction cost (₱, optional)", value=0.0, step=0.5, key="fr_ptx")
+    EXP = exp_bps if inc_exp else 0.0
+
+    g = profit_table(dseg, keys, EXP)
     if g.empty:
         st.info("No volume for this segment / period.")
         st.stop()
-    st.caption(f"Floor = interchange (merchant-specific) + **{spread:.0f} bps** spread"
-               + (f" + **{EXP_FLOOR:.0f} bps** simulated expense" if inc_exp else " (expense not included)")
-               + (f" + ₱{ptx:,.2f} ÷ avg ticket" if ptx else ""))
-    g["FLOOR"] = g.WTD_IC + (spread + EXP_FLOOR) / 1e4 + (ptx / g.TICKET).fillna(0)
+    g["FLOOR"] = g.WTD_IC + (EXP + spread) / 1e4 + (ptx / g.TICKET).fillna(0)
     g["GAP_BPS"] = (g.WTD_MDR - g.FLOOR) * 1e4
     g["BELOW"] = g.GAP_BPS < 0
     g["UPLIFT"] = np.where(g.BELOW, (g.FLOOR - g.WTD_MDR) * g.VOLUME, 0.0)
+    g["FLOOR_MDR"] = np.maximum(g.WTD_MDR, g.FLOOR)
+    g["CONTRIB_AT_FLOOR"] = (g.FLOOR_MDR - g.WTD_IC - EXP / 1e4) * g.VOLUME
+    g, _ = assign_quadrants(g, 80, 0.0)
+
+    st.subheader("A · Minimum MDR floor")
+    st.caption(f"Floor = interchange (merchant-specific) + **{EXP:.0f} bps** expense + **{spread:.0f} bps** required "
+               f"margin" + (f" + ₱{ptx:,.2f} ÷ avg ticket" if ptx else "")
+               + ". The expense is **inside the floor**, so it decides who is below and by how much.")
+    below = g[g.BELOW]
+    tot_v = g.VOLUME.sum()
+    c = st.columns(4)
+    c[0].metric("Entities below floor", f"{len(below):,} of {len(g):,}",
+                f"{below.VOLUME.sum() / tot_v:.1%} of volume", delta_color="off")
+    c[1].metric("Vol-weighted floor MDR", f"{(g.FLOOR * g.VOLUME).sum() / tot_v:.2%}",
+                f"current {g.MDR_REV.sum() / tot_v:.2%}", delta_color="off")
+    c[2].metric(f"Extra MDR revenue at floor ({PER_LBL})", fmt_php(below.UPLIFT.sum()),
+                f"annualised {fmt_php(below.UPLIFT.sum() * ANN)}", delta_color="off")
+    c[3].metric(f"Contribution after {EXP:.0f} bps expense", fmt_php(g.CONTRIB_AT_FLOOR.sum()),
+                f"today {fmt_php(g.CONTRIB.sum())} → at floor", delta_color="off")
+    st.caption("**Extra MDR revenue** = (floor − current MDR) × volume for merchants below the floor. Interchange and "
+               "expense don't change at the same volume, so the same amount is added to contribution – the last card "
+               "shows contribution after expense today vs at the floor.")
+
+    st.markdown("##### Look up one merchant")
+    pick = st.selectbox("Merchant / entity", g.sort_values("VOLUME", ascending=False).NAME.tolist(), key="fr_pick")
+    r = g[g.NAME == pick].iloc[0]
+    c = st.columns(5)
+    c[0].metric("Current MDR", f"{r.WTD_MDR:.2%}", f"margin {r.MARGIN_BPS:+.1f} bps after expense",
+                delta_color="off")
+    c[1].metric("Weighted interchange", f"{r.WTD_IC:.2%}")
+    c[2].metric("Repriced MDR (floor)", f"{r.FLOOR:.2%}",
+                f"{-r.GAP_BPS:+.1f} bps vs current" if r.BELOW else "already at / above floor", delta_color="off")
+    c[3].metric("Contribution today → at floor", fmt_php(r.CONTRIB_AT_FLOOR), f"today {fmt_php(r.CONTRIB)}",
+                delta_color="off")
+    c[4].metric("Extra MDR revenue (annualised)", fmt_php(r.UPLIFT * ANN), f"{fmt_php(r.UPLIFT)} for {PER_LBL}",
+                delta_color="off")
+
+    st.markdown("##### Entities priced below their floor – repriced MDR to quote")
+    bt = below.sort_values("UPLIFT", ascending=False)[["NAME", "INDUSTRY", "MCC", "VOLUME", "TICKET", "WTD_IC",
+                                                        "WTD_MDR", "FLOOR", "GAP_BPS", "CONTRIB",
+                                                        "CONTRIB_AT_FLOOR", "UPLIFT"]].copy()
+    bt["ANN"] = bt.UPLIFT * ANN
+    bt.columns = ["Name", "Main industry", "Main MCC", "Volume", "Avg ticket", "Wtd IC", "Current MDR",
+                  "Repriced MDR (floor)", "Gap (bps)", "Contribution today", "Contribution at floor",
+                  "Extra MDR revenue (period)", "Extra MDR revenue (annualised)"]
+    money_table(bt, {"Volume": "{:,.0f}", "Avg ticket": "{:,.0f}", "Wtd IC": "{:.2%}", "Current MDR": "{:.2%}",
+                     "Repriced MDR (floor)": "{:.2%}", "Gap (bps)": "{:+.1f}", "Contribution today": "{:,.0f}",
+                     "Contribution at floor": "{:,.0f}", "Extra MDR revenue (period)": "{:,.0f}",
+                     "Extra MDR revenue (annualised)": "{:,.0f}"}, height=360)
+
+    grp = st.radio("Suggested floor by", ["INDUSTRY", "MCC", "TICKET_BAND"], horizontal=True, key="fr_grp",
+                   format_func={"INDUSTRY": "Industry", "MCC": "MCC", "TICKET_BAND": "Ticket size band"}.get)
     bands = [0, 500, 2000, 10000, 50000, np.inf]
     blabels = ["< ₱500", "₱500–2K", "₱2K–10K", "₱10K–50K", "≥ ₱50K"]
     g["TICKET_BAND"] = pd.cut(g.TICKET, bands, labels=blabels, right=False).astype(str)
-    below = g[g.BELOW]
-    c = st.columns(4)
-    c[0].metric("Entities below floor", f"{len(below):,} of {len(g):,}",
-                f"{below.VOLUME.sum() / g.VOLUME.sum():.1%} of volume", delta_color="off")
-    c[1].metric("Vol-weighted floor MDR", f"{(g.FLOOR * g.VOLUME).sum() / g.VOLUME.sum():.2%}",
-                f"current {g.MDR_REV.sum() / g.VOLUME.sum():.2%}", delta_color="off")
-    c[2].metric(f"Uplift if all raised to floor ({PER_LBL})", fmt_php(below.UPLIFT.sum()), "no volume loss",
-                delta_color="off")
-    c[3].metric("Annualised uplift", fmt_php(below.UPLIFT.sum() * ANN), f"×{ANN:.2f}", delta_color="off")
 
-    # ---- single-merchant lookup: the repriced MDR to quote
-    st.markdown("##### Look up one merchant")
-    pick = st.selectbox("Merchant / entity", g.sort_values("VOLUME", ascending=False).NAME.tolist(), key="fl_pick")
-    r = g[g.NAME == pick].iloc[0]
-    c = st.columns(5)
-    c[0].metric("Current MDR", f"{r.WTD_MDR:.2%}")
-    c[1].metric("Weighted interchange", f"{r.WTD_IC:.2%}")
-    c[2].metric("Repriced MDR (floor)", f"{r.FLOOR:.2%}",
-                f"{-r.GAP_BPS:+.1f} bps vs current" if r.BELOW else "already at / above floor",
-                delta_color="off")
-    c[3].metric("Gap to floor", f"{r.GAP_BPS:+.1f} bps")
-    c[4].metric("Uplift at floor (annualised)", fmt_php(r.UPLIFT * ANN), f"{fmt_php(r.UPLIFT)} for {PER_LBL}",
-                delta_color="off")
-
-    st.subheader("Entities priced below their floor – repriced MDR to quote")
-    bt = below.sort_values("UPLIFT", ascending=False)[["NAME", "INDUSTRY", "MCC", "VOLUME", "TICKET", "WTD_IC",
-                                                        "WTD_MDR", "FLOOR", "GAP_BPS", "UPLIFT"]].copy()
-    bt["ANN"] = bt.UPLIFT * ANN
-    bt.columns = ["Name", "Main industry", "Main MCC", "Volume", "Avg ticket", "Wtd IC", "Current MDR",
-                  "Repriced MDR (floor)", "Gap (bps)", "Uplift to floor (period)", "Uplift (annualised)"]
-    money_table(bt, {"Volume": "{:,.0f}", "Avg ticket": "{:,.0f}", "Wtd IC": "{:.2%}", "Current MDR": "{:.2%}",
-                     "Repriced MDR (floor)": "{:.2%}", "Gap (bps)": "{:+.1f}", "Uplift to floor (period)": "{:,.0f}",
-                     "Uplift (annualised)": "{:,.0f}"}, height=380)
     def _grp(t):
         v = t.VOLUME.sum()
         return pd.Series({
@@ -611,7 +533,7 @@ if SEC == SECTIONS[2]:
             "Floor (vol-wtd)": (t.FLOOR * t.VOLUME).sum() / v,
             "Floor (90th pct merchant)": np.nanpercentile(t.FLOOR, 90),
             "Min current MDR": t.WTD_MDR.min(), "# below floor": int(t.BELOW.sum()),
-            "Vol below floor": t.loc[t.BELOW, "VOLUME"].sum() / v, "Uplift to floor": t.UPLIFT.sum()})
+            "Vol below floor": t.loc[t.BELOW, "VOLUME"].sum() / v, "Extra MDR revenue": t.UPLIFT.sum()})
 
     gs = g.groupby(grp, dropna=False).apply(_grp, include_groups=False).reset_index()
     if grp == "TICKET_BAND":
@@ -622,36 +544,129 @@ if SEC == SECTIONS[2]:
         gs = gs.sort_values("Volume", ascending=False)
     gs["Headroom (bps)"] = (gs["Current wtd MDR"] - gs["Floor (vol-wtd)"]) * 1e4
     gname = {"INDUSTRY": "Industry", "MCC": "MCC", "TICKET_BAND": "Ticket band"}[grp]
-    st.subheader(f"Suggested MDR floor by {gname.lower()} – {seg_f}, {PER_LBL}")
+    st.markdown(f"##### Suggested MDR floor by {gname.lower()} – {seg_f}, {PER_LBL}")
     money_table(gs.rename(columns={grp: gname}),
                 {"Entities": "{:,.0f}", "Volume": "{:,.0f}", "Avg ticket": "{:,.0f}", "Wtd IC": "{:.2%}",
                  "Current wtd MDR": "{:.2%}", "Floor (vol-wtd)": "{:.2%}", "Floor (90th pct merchant)": "{:.2%}",
-                 "Min current MDR": "{:.2%}", "Vol below floor": "{:.1%}", "Uplift to floor": "{:,.0f}",
-                 "Headroom (bps)": "{:+.1f}"}, height=360)
-    top = gs.head(20) if grp != "TICKET_BAND" else gs
-    long = pd.concat([pd.DataFrame({gname: top[grp].astype(str), "Rate": top[c_], "Series": c_})
-                      for c_ in ["Wtd IC", "Floor (vol-wtd)", "Current wtd MDR"]])
-    c1, c2 = st.columns(2)
-    c1.plotly_chart(px.bar(long, x=gname, y="Rate", color="Series", barmode="group",
-                           color_discrete_map={"Wtd IC": "#A9B8C9", "Floor (vol-wtd)": RR_COLOR,
-                                               "Current wtd MDR": "#1F4E79"},
-                           title=f"Interchange vs floor vs current MDR by {gname.lower()}")
-                    .update_yaxes(tickformat=".2%").update_xaxes(type="category")
-                    .update_layout(height=460, legend_title_text=""), width="stretch")
-    gg = g[g.TICKET > 0].copy()
-    gg["Status"] = gg.BELOW.map({True: "Below floor", False: "At / above floor"})
-    gg["GAP_PLOT"] = gg.GAP_BPS.clip(*np.nanpercentile(gg.GAP_BPS, [2, 98]))
-    c2.plotly_chart(px.scatter(gg, x="TICKET", y="GAP_PLOT", color="Status", size="VOLUME", size_max=30, log_x=True,
-                               color_discrete_map={"Below floor": "#C0392B", "At / above floor": "#2E8B57"},
-                               hover_name="NAME", hover_data={"GAP_BPS": ":+.1f", "WTD_MDR": ":.2%", "FLOOR": ":.2%",
-                                                              "GAP_PLOT": False, "VOLUME": ":,.0f"},
-                               labels={"TICKET": "Average ticket (₱, log)", "GAP_PLOT": "Current MDR − floor (bps)"},
-                               title="Gap to floor by ticket size")
-                    .add_hline(y=0, line_dash="dash", line_color="grey")
-                    .update_layout(height=460, legend_title_text=""), width="stretch")
+                 "Min current MDR": "{:.2%}", "Vol below floor": "{:.1%}", "Extra MDR revenue": "{:,.0f}",
+                 "Headroom (bps)": "{:+.1f}"}, height=320)
+    with st.expander("Floor charts"):
+        top = gs.head(20) if grp != "TICKET_BAND" else gs
+        long = pd.concat([pd.DataFrame({gname: top[grp].astype(str), "Rate": top[c_], "Series": c_})
+                          for c_ in ["Wtd IC", "Floor (vol-wtd)", "Current wtd MDR"]])
+        c1, c2 = st.columns(2)
+        c1.plotly_chart(px.bar(long, x=gname, y="Rate", color="Series", barmode="group",
+                               color_discrete_map={"Wtd IC": "#A9B8C9", "Floor (vol-wtd)": RR_COLOR,
+                                                   "Current wtd MDR": "#1F4E79"},
+                               title=f"Interchange vs floor vs current MDR by {gname.lower()}")
+                        .update_yaxes(tickformat=".2%").update_xaxes(type="category")
+                        .update_layout(height=440, legend_title_text=""), width="stretch")
+        gg = g[g.TICKET > 0].copy()
+        gg["Status"] = gg.BELOW.map({True: "Below floor", False: "At / above floor"})
+        gg["GAP_PLOT"] = gg.GAP_BPS.clip(*np.nanpercentile(gg.GAP_BPS, [2, 98]))
+        c2.plotly_chart(px.scatter(gg, x="TICKET", y="GAP_PLOT", color="Status", size="VOLUME", size_max=30,
+                                   log_x=True, color_discrete_map={"Below floor": "#C0392B",
+                                                                   "At / above floor": "#2E8B57"},
+                                   hover_name="NAME", hover_data={"GAP_BPS": ":+.1f", "WTD_MDR": ":.2%",
+                                                                  "FLOOR": ":.2%", "GAP_PLOT": False},
+                                   labels={"TICKET": "Average ticket (₱, log)", "GAP_PLOT": "Current MDR − floor (bps)"},
+                                   title="Gap to floor by ticket size")
+                        .add_hline(y=0, line_dash="dash", line_color="grey")
+                        .update_layout(height=440, legend_title_text=""), width="stretch")
     cA, cB = st.columns(2)
-    cA.download_button("Download floor by group (CSV)", gs.to_csv(index=False).encode(),
-                       file_name=f"mdr_floor_by_{grp.lower()}.csv", key="fl_dl1")
-    cB.download_button("Download below-floor list (CSV)", bt.to_csv(index=False).encode(),
-                       file_name="below_floor_merchants.csv", key="fl_dl2")
-    st.caption("Uplift assumes no volume loss – use ② Repricing Simulator → 'Raise to floor' to test attrition.")
+    cA.download_button("Download below-floor list (CSV)", bt.to_csv(index=False).encode(),
+                       file_name="below_floor_merchants.csv", key="fr_dl1")
+    cB.download_button("Download floor by group (CSV)", gs.to_csv(index=False).encode(),
+                       file_name=f"mdr_floor_by_{grp.lower()}.csv", key="fr_dl2")
+
+    # ================= PART B – REPRICING
+    st.divider()
+    st.subheader("B · Repricing simulator")
+    st.caption(f"New contribution = (new MDR − interchange − {EXP:.0f} bps expense) × retained volume. Lost volume "
+               "takes its interchange and expense with it. Default = move everyone below the floor up to it.")
+    cA, cB = st.columns([1.2, 2.8])
+    mode = cA.radio("Who to reprice", ["Below the floor (Part A)", "Industry", "Quadrant", "Specific names",
+                                       "Everyone in segment"], key="sim_mode")
+    if mode == "Below the floor (Part A)":
+        sel = g.BELOW.copy()
+        cB.caption(f"{int(sel.sum()):,} entities below the floor above.")
+    elif mode == "Industry":
+        sel = g.INDUSTRY.isin(cB.multiselect("Industries", sorted(g.INDUSTRY.dropna().unique()), key="sim_ind"))
+    elif mode == "Quadrant":
+        sel = g.QUADRANT.isin(cB.multiselect("Quadrants (80% volume cut-off, 0 bps margin after expense)",
+                                             list(QUAD_COLORS), default=[list(QUAD_COLORS)[1]], key="sim_quad"))
+    elif mode == "Specific names":
+        sel = g.NAME.isin(cB.multiselect("Entities", g.sort_values("VOLUME", ascending=False).NAME.tolist(),
+                                         key="sim_names"))
+    else:
+        sel = pd.Series(True, index=g.index)
+    min_vol = cB.number_input("…and with period volume of at least (₱)", value=0.0, step=100000.0, key="sim_minvol")
+    sel &= g.VOLUME >= min_vol
+
+    cA, cB, cC = st.columns([1.6, 1.2, 1.2])
+    action = cA.radio("Pricing action", ["Raise to floor (Part A)", "Add bps to current MDR",
+                                         "Set MDR to a fixed rate"], key="sim_act")
+    if action == "Raise to floor (Part A)":
+        new = g.FLOOR_MDR
+        cB.caption("Uses the floor settings above.")
+    elif action == "Add bps to current MDR":
+        new = g.WTD_MDR + cB.number_input("Increase (bps)", value=10.0, step=5.0, key="sim_add") / 1e4
+    else:
+        new = pd.Series(cB.number_input("New MDR (%)", value=2.00, step=0.05, format="%.2f", key="sim_set") / 100,
+                        index=g.index)
+    attr = cC.slider("Volume lost from merchants whose MDR rises (%)", 0, 60, 10, key="sim_attr") / 100
+
+    g["NEW_MDR"] = np.where(sel, new, g.WTD_MDR)
+    g["CHANGED"] = sel & (g.NEW_MDR.round(8) != g.WTD_MDR.round(8))
+    g["UP"] = g.NEW_MDR > g.WTD_MDR + 1e-10
+    g["NEW_VOL"] = np.where(g.UP, g.VOLUME * (1 - attr), g.VOLUME)
+    g["NEW_CONTRIB"] = (g.NEW_MDR - g.WTD_IC - EXP / 1e4) * g.NEW_VOL
+    g["DELTA"] = g.NEW_CONTRIB - g.CONTRIB
+    ch = g[g.CHANGED]
+    cur_tot, new_tot = g.CONTRIB.sum(), g.NEW_CONTRIB.sum()
+    if ch.empty:
+        st.info("No entities are repriced with these settings.")
+    else:
+        full = ((ch.NEW_MDR - ch.WTD_IC - EXP / 1e4) * ch.VOLUME).sum()
+        full = 0.0 if abs(full) < 1 else full
+        cur_ch = ch.CONTRIB.sum()
+        be_txt = ("n/a – new price only breaks even (or below)" if full <= 0 else
+                  "any – group earns ≤ 0 today" if cur_ch <= 0 else f"{max(0.0, 1 - cur_ch / full):.1%}")
+        c = st.columns(5)
+        c[0].metric("Entities repriced", f"{len(ch):,} of {len(g):,}",
+                    f"{ch.VOLUME.sum() / tot_v:.1%} of volume", delta_color="off")
+        c[1].metric(f"Contribution – current ({PER_LBL})", fmt_php(cur_tot),
+                    f"{cur_tot / tot_v * 1e4:+.1f} bps after {EXP:.0f} bps expense", delta_color="off")
+        c[2].metric("Contribution – simulated", fmt_php(new_tot), fmt_php(new_tot - cur_tot))
+        c[3].metric("Annualised change", fmt_php((new_tot - cur_tot) * ANN), f"×{ANN:.2f} of period",
+                    delta_color="off")
+        c[4].metric("Break-even volume loss", be_txt, "above this, repricing loses money", delta_color="off")
+        xs = np.linspace(0, 0.6, 61)
+        base_unch = g.loc[~g.UP, "NEW_CONTRIB"].sum()
+        up = g[g.UP]
+        up_unit = (up.NEW_MDR - up.WTD_IC - EXP / 1e4) * up.VOLUME
+        sens = pd.DataFrame({"Volume lost": xs, "Contribution": [base_unch + (up_unit * (1 - a)).sum() for a in xs]})
+        f1 = px.line(sens, x="Volume lost", y="Contribution", title="Sensitivity – contribution vs volume lost")
+        f1.add_hline(y=cur_tot, line_dash="dash", line_color="grey", annotation_text="current")
+        f1.add_vline(x=attr, line_dash="dot", line_color=RR_COLOR, annotation_text="assumed")
+        c1, c2 = st.columns(2)
+        c1.plotly_chart(f1.update_xaxes(tickformat=".0%").update_layout(height=420), width="stretch")
+        top = ch.reindex(ch.DELTA.abs().sort_values(ascending=False).index).head(15).sort_values("DELTA")
+        c2.plotly_chart(px.bar(top, x="DELTA", y="NAME", orientation="h", title="Largest changes (₱, period)",
+                               color=(top.DELTA >= 0).map({True: "Gain", False: "Loss"}),
+                               color_discrete_map={"Gain": "#2E8B57", "Loss": "#C0392B"})
+                        .update_layout(height=420, showlegend=False).update_yaxes(type="category", title=None),
+                        width="stretch")
+        tbl = ch.sort_values("DELTA", ascending=False)[
+            ["NAME", "INDUSTRY", "VOLUME", "NEW_VOL", "WTD_IC", "WTD_MDR", "NEW_MDR", "MARGIN_BPS", "CONTRIB",
+             "NEW_CONTRIB", "DELTA"]].copy()
+        tbl.insert(8, "NEW_BPS", (tbl.NEW_MDR - tbl.WTD_IC) * 1e4 - EXP)
+        tbl["ANN_DELTA"] = tbl.DELTA * ANN
+        tbl.columns = ["Name", "Main industry", "Volume", "Retained volume", "Wtd IC", "Current MDR", "New MDR",
+                       "Current margin (bps)", "New margin (bps)", "Current contribution", "New contribution",
+                       "Δ (period)", "Δ (annualised)"]
+        money_table(tbl, {c_: ("{:.2%}" if c_ in ("Wtd IC", "Current MDR", "New MDR") else
+                               "{:+.1f}" if "bps" in c_ else "{:+,.0f}" if c_.startswith("Δ") else "{:,.0f}")
+                          for c_ in tbl.columns if c_ not in ("Name", "Main industry")}, height=380)
+        st.download_button("Download repricing scenario (CSV)", tbl.to_csv(index=False).encode(),
+                           file_name=f"repricing_{PER_LBL.replace(' ', '_')}.csv", key="sim_dl")
