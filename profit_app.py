@@ -7,11 +7,10 @@ Economics (per merchant / MID / sub-merchant, actual volumes):
   Gross MDR revenue  = Σ(MDR × volume)
   Interchange        = Σ(interchange rate × volume)
   Net MDR revenue    = Gross MDR revenue − Interchange
-  Simulated expense  = volume × expense bps / 10,000      (sidebar; 0 = ignore)
+  Simulated expense  = volume × expense bps / 10,000
   Contribution       = Net MDR revenue − Simulated expense
-Sections (only the selected one is computed):
-  ① Profitability Map
-  ② Floor & Repricing – minimum MDR floor first, then a repricing simulator (default action = raise to that floor)
+Sections: ① Profitability Map   ② Floor & Repricing (floor first, repricing simulator below)
+Data reloads automatically when a repo file is replaced (cache key includes file modified-time + size).
 """
 import calendar
 import os
@@ -135,6 +134,14 @@ def _parse_dates(s):
     return out
 
 
+def file_sig(src):
+    """Fingerprint of a data source – changes whenever the file is replaced, which forces a reload."""
+    if isinstance(src, str) and os.path.exists(src):
+        stt = os.stat(src)
+        return (float(stt.st_mtime), int(stt.st_size))
+    return (str(getattr(src, "name", "")), int(getattr(src, "size", 0) or 0))
+
+
 @st.cache_resource(show_spinner="Loading Card MIS…", max_entries=2)
 def load_card(name, src, sig=None):
     d = _read_any(src, name)
@@ -177,7 +184,7 @@ def _sniff_header(path):
     return []
 
 
-@st.cache_data(ttl=300)
+@st.cache_data(ttl=60)
 def scan_repo():
     found = []
     for d in SCAN_DIRS:
@@ -206,7 +213,7 @@ def fmt_php(x):
         return "-"
     if abs(x) < 0.5:
         return "₱0"
-    sign = "-" if x < 0 else ""          # sign BEFORE ₱ so Streamlit reads negatives as red / down
+    sign = "-" if x < 0 else ""
     x = abs(x)
     for div, s in [(1e9, "B"), (1e6, "M"), (1e3, "K")]:
         if x >= div:
@@ -215,7 +222,6 @@ def fmt_php(x):
 
 
 def fmt_delta(x):
-    """Signed ₱ change for st.metric deltas: '+₱9.15M' (green ↑) or '-₱23.96M' (red ↓)."""
     if pd.isna(x) or abs(x) < 0.5:
         return "₱0"
     return ("+" if x > 0 else "") + fmt_php(x)
@@ -296,7 +302,12 @@ def seg_level_picker(prefix, allow_all=False):
 st.sidebar.title("Profitability")
 if MAIN_APP_URL:
     st.sidebar.markdown(f"[← Back to main dashboard]({MAIN_APP_URL})")
-upload = st.sidebar.file_uploader("Upload Card MIS CSV (optional)", type=["csv", "xlsx"], key="up_card")
+upload = st.sidebar.file_uploader("Upload Card MIS CSV (optional – overrides repo file)", type=["csv", "xlsx"],
+                                  key="up_card")
+if st.sidebar.button("Re-scan repo files / reload data"):
+    st.cache_data.clear()
+    st.cache_resource.clear()
+    st.rerun()
 cands = scan_repo()
 if upload is not None:
     src_name, src = upload.name, upload
@@ -307,16 +318,15 @@ elif cands:
 else:
     st.info("No Card MIS file found in the repo – upload one in the sidebar.")
     st.stop()
-if st.sidebar.button("Re-scan repo files"):
-    scan_repo.clear()
-    load_card.clear()
-    st.rerun()
 try:
     card_raw = load_card(src_name, src, file_sig(src))
 except Exception as e:
     st.error(f"Could not load data: {e}")
     st.stop()
-st.sidebar.caption(f"✅ **{src_name}** → Card MIS")
+_sig = file_sig(src)
+st.sidebar.caption(f"✅ **{src_name}** → Card MIS · months {card_raw.YEAR_MONTH.min()} → {card_raw.YEAR_MONTH.max()}"
+                   + (f" · file updated {pd.Timestamp(_sig[0], unit='s'):%Y-%m-%d %H:%M} UTC"
+                      if isinstance(_sig[0], float) else " · uploaded file"))
 
 MONTHS = sorted(card_raw["YEAR_MONTH"].dropna().unique())
 LATEST_M = MONTHS[-1]
@@ -353,8 +363,7 @@ st.sidebar.divider()
 st.sidebar.subheader("Simulated expense")
 OPEX_BPS = st.sidebar.number_input(
     "Simulated operating expense (bps of volume)", min_value=0.0, value=0.0, step=5.0, key="opex_bps",
-    help="Estimated non-interchange cost per ₱ of volume – processing / Hitachi, scheme & license fees, txn and MID "
-         "costs, people. Used by every section. 0 = interchange only.")
+    help="Estimated non-interchange cost per ₱ of volume. Used by the map; pre-fills section ②. 0 = interchange only.")
 HAS_OPEX = OPEX_BPS > 0
 st.sidebar.caption(f"Margin = MDR − interchange − **{OPEX_BPS:.0f} bps** expense" if HAS_OPEX
                    else "Margin = MDR − interchange (no expense applied)")
@@ -364,10 +373,9 @@ MRG_LBL = "Margin after expense (bps)" if HAS_OPEX else "Net MDR margin (bps)"
 SECTIONS = ["① Profitability Map", "② Floor & Repricing"]
 st.title("Merchant Acquiring – Profitability")
 SEC = st.radio("Section", SECTIONS, horizontal=True, key="sec", label_visibility="collapsed")
-st.caption(
-    "Basis: **net MDR revenue = Σ(MDR × volume) − Σ(interchange × volume)**"
-    + (f", less **simulated expense = volume × {OPEX_BPS:.0f} bps** → **contribution**" if HAS_OPEX else "")
-    + f" · {PER_LBL} · actual volumes (not run-rated); annualised figures scale by 12 ÷ months in period.")
+st.caption("Basis: **net MDR revenue = Σ(MDR × volume) − Σ(interchange × volume)**"
+           + (f", less **simulated expense = volume × {OPEX_BPS:.0f} bps** → **contribution**" if HAS_OPEX else "")
+           + f" · {PER_LBL} · actual volumes (not run-rated); annualised figures scale by 12 ÷ months in period.")
 
 # ================================================================ ① PROFITABILITY MAP
 if SEC == SECTIONS[0]:
@@ -456,15 +464,11 @@ if SEC == SECTIONS[1]:
                "merchants to that floor (or any other price) and the effect of losing volume. "
                "Both parts use the same segment, level, period and expense.")
     seg_f, keys, dseg = seg_level_picker("fr", allow_all=True)
-
-    # ---------- shared floor inputs
     cA, cB, cC, cD = st.columns(4)
-    inc_exp = cA.checkbox("Include simulated expense", value=True, key="fr_inc_exp",
-                          help="Ticked = floor and contribution include the expense below.")
+    inc_exp = cA.checkbox("Include simulated expense", value=True, key="fr_inc_exp")
     exp_bps = cB.number_input("Simulated expense (bps of volume)", min_value=0.0, step=5.0,
                               value=float(OPEX_BPS if HAS_OPEX else 80.0), disabled=not inc_exp,
-                              key=f"fr_exp_{OPEX_BPS}",
-                              help="Pre-filled from the sidebar (80 bps if the sidebar is 0).")
+                              key=f"fr_exp_{OPEX_BPS}", help="Pre-filled from the sidebar (80 bps if the sidebar is 0).")
     spread = cC.number_input("Required margin after expense (bps)", value=0.0, step=5.0, key="fr_spread",
                              help="Extra margin on top of interchange + expense. 0 = break-even.")
     ptx = cD.number_input("Per-transaction cost (₱, optional)", value=0.0, step=0.5, key="fr_ptx")
@@ -482,10 +486,11 @@ if SEC == SECTIONS[1]:
     g["CONTRIB_AT_FLOOR"] = (g.FLOOR_MDR - g.WTD_IC - EXP / 1e4) * g.VOLUME
     g, _ = assign_quadrants(g, 80, 0.0)
 
+    # ================= PART A – FLOOR
     st.subheader("A · Minimum MDR floor")
     st.caption(f"Floor = interchange (merchant-specific) + **{EXP:.0f} bps** expense + **{spread:.0f} bps** required "
                f"margin" + (f" + ₱{ptx:,.2f} ÷ avg ticket" if ptx else "")
-               + ". The expense is **inside the floor**, so it decides who is below and by how much.")
+               + ". The expense is inside the floor, so it decides who is below and by how much.")
     below = g[g.BELOW]
     tot_v = g.VOLUME.sum()
     c = st.columns(4)
@@ -497,21 +502,16 @@ if SEC == SECTIONS[1]:
                 f"annualised {fmt_php(below.UPLIFT.sum() * ANN)}", delta_color="off")
     c[3].metric(f"Contribution after {EXP:.0f} bps expense", fmt_php(g.CONTRIB_AT_FLOOR.sum()),
                 f"today {fmt_php(g.CONTRIB.sum())} → at floor", delta_color="off")
-    st.caption("**Extra MDR revenue** = (floor − current MDR) × volume for merchants below the floor. Interchange and "
-               "expense don't change at the same volume, so the same amount is added to contribution – the last card "
-               "shows contribution after expense today vs at the floor.")
 
     st.markdown("##### Look up one merchant")
     pick = st.selectbox("Merchant / entity", g.sort_values("VOLUME", ascending=False).NAME.tolist(), key="fr_pick")
     r = g[g.NAME == pick].iloc[0]
     c = st.columns(5)
-    c[0].metric("Current MDR", f"{r.WTD_MDR:.2%}", f"margin {r.MARGIN_BPS:+.1f} bps after expense",
-                delta_color="off")
+    c[0].metric("Current MDR", f"{r.WTD_MDR:.2%}", f"margin {r.MARGIN_BPS:+.1f} bps after expense", delta_color="off")
     c[1].metric("Weighted interchange", f"{r.WTD_IC:.2%}")
     c[2].metric("Repriced MDR (floor)", f"{r.FLOOR:.2%}",
                 f"{-r.GAP_BPS:+.1f} bps vs current" if r.BELOW else "already at / above floor", delta_color="off")
-    c[3].metric("Contribution today → at floor", fmt_php(r.CONTRIB_AT_FLOOR), f"today {fmt_php(r.CONTRIB)}",
-                delta_color="off")
+    c[3].metric("Contribution at floor", fmt_php(r.CONTRIB_AT_FLOOR), f"today {fmt_php(r.CONTRIB)}", delta_color="off")
     c[4].metric("Extra MDR revenue (annualised)", fmt_php(r.UPLIFT * ANN), f"{fmt_php(r.UPLIFT)} for {PER_LBL}",
                 delta_color="off")
 
@@ -591,8 +591,8 @@ if SEC == SECTIONS[1]:
     # ================= PART B – REPRICING
     st.divider()
     st.subheader("B · Repricing simulator")
-    st.caption(f"New contribution = (new MDR − interchange − {EXP:.0f} bps expense) × retained volume. Lost volume "
-               "takes its interchange and expense with it. Default = move everyone below the floor up to it.")
+    st.caption(f"Simulated = (new MDR − interchange [− {EXP:.0f} bps expense]) × retained volume. Lost volume takes "
+               "its interchange and expense with it. Default = move everyone below the floor up to it.")
     cA, cB = st.columns([1.2, 2.8])
     mode = cA.radio("Who to reprice", ["Below the floor (Part A)", "Industry", "Quadrant", "Specific names",
                                        "Everyone in segment"], key="sim_mode")
@@ -629,8 +629,8 @@ if SEC == SECTIONS[1]:
     g["CHANGED"] = sel & (g.NEW_MDR.round(8) != g.WTD_MDR.round(8))
     g["UP"] = g.NEW_MDR > g.WTD_MDR + 1e-10
     g["NEW_VOL"] = np.where(g.UP, g.VOLUME * (1 - attr), g.VOLUME)
-    g["NEW_NET"] = (g.NEW_MDR - g.WTD_IC) * g.NEW_VOL                    # net of interchange only
-    g["NEW_CONTRIB"] = g.NEW_NET - g.NEW_VOL * EXP / 1e4                   # net of interchange AND expense
+    g["NEW_NET"] = (g.NEW_MDR - g.WTD_IC) * g.NEW_VOL
+    g["NEW_CONTRIB"] = g.NEW_NET - g.NEW_VOL * EXP / 1e4
     g["DELTA_NET"] = g.NEW_NET - g.NET_REV
     g["DELTA"] = g.NEW_CONTRIB - g.CONTRIB
     ch = g[g.CHANGED]
@@ -665,28 +665,24 @@ if SEC == SECTIONS[1]:
         n_rep, n_not = int(rep_mask.sum()), int((~rep_mask).sum())
         for title, cur_col, new_col, bps_lbl, _ in measures:
             st.markdown(f"**{title}**")
-            rows = []
             for lbl, m in [(f"Repriced ({n_rep:,})", rep_mask), (f"Not repriced ({n_not:,})", ~rep_mask),
                            ("Total", pd.Series(True, index=g.index))]:
                 cur_v, new_v = g.loc[m, cur_col].sum(), g.loc[m, new_col].sum()
                 vol = g.loc[m, "VOLUME"].sum()
-                rows.append((lbl, cur_v, new_v, vol))
-            for lbl, cur_v, new_v, vol in rows:
+                chg = new_v - cur_v
                 c = st.columns([1.1, 2, 2, 2])
                 c[0].markdown(f"<div style='padding-top:1.6rem;font-weight:{700 if lbl == 'Total' else 500}'>"
                               f"{lbl}</div>", unsafe_allow_html=True)
                 c[1].metric(f"Current ({PER_LBL})", fmt_php(cur_v),
                             f"{cur_v / vol * 1e4:+.1f} {bps_lbl}" if vol else None, delta_color="off")
                 c[2].metric("Simulated", fmt_php(new_v),
-                            f"{fmt_delta(new_v - cur_v)} vs current" if abs(new_v - cur_v) >= 0.5 else "unchanged",
-                            delta_color="normal" if abs(new_v - cur_v) >= 0.5 else "off")
-                c[3].metric("Annualised change", fmt_delta((new_v - cur_v) * ANN), f"×{ANN:.2f} of period",
-                            delta_color="off")
-        st.caption("**Repriced** = merchants whose MDR changes in this scenario. **Not repriced** = everyone else in "
-                   "the segment (unchanged). Total = both. At break-even floor pricing (0 bps margin) the repriced "
-                   "group's simulated contribution is ₱0 – any positive total comes from the not-repriced merchants.")
+                            f"{fmt_delta(chg)} vs current" if abs(chg) >= 0.5 else "unchanged",
+                            delta_color="normal" if abs(chg) >= 0.5 else "off")
+                c[3].metric("Annualised change", fmt_delta(chg * ANN), f"×{ANN:.2f} of period", delta_color="off")
+        st.caption("**Repriced** = merchants whose MDR changes in this scenario. **Not repriced** = everyone else in the "
+                   "segment (unchanged). At break-even floor pricing (0 bps margin) the repriced group's simulated "
+                   "contribution is ₱0 – any positive total comes from the not-repriced merchants.")
 
-        # ---- sensitivity: one chart per measure (own y-axis – they sit far apart in ₱)
         xs = np.linspace(0, 0.6, 61)
         up, dn = g[g.UP], g[~g.UP]
         sens_cols = st.columns(len(measures))
@@ -702,16 +698,10 @@ if SEC == SECTIONS[1]:
             f1.add_vline(x=attr, line_dash="dot", line_color=RR_COLOR, annotation_text=f"assumed {attr:.0%}")
             col.plotly_chart(f1.update_xaxes(tickformat=".0%").update_layout(height=400, yaxis_title=None),
                              width="stretch")
-        if SHOW_EXP:
-            st.caption("Two charts because the measures sit far apart in ₱ (expense is ~"
-                       f"{fmt_php(g.VOLUME.sum() * EXP / 1e4)} for the period). Lost volume removes its interchange "
-                       "in both, and also its expense in the contribution chart – so contribution falls more slowly "
-                       "(or even rises) when loss-making volume leaves.")
 
         top = ch.reindex(ch.DELTA.abs().sort_values(ascending=False).index).head(15).sort_values("DELTA")
         st.plotly_chart(px.bar(top, x="DELTA", y="NAME", orientation="h",
-                               title=f"Largest changes in {'contribution' if SHOW_EXP else 'net MDR revenue'} "
-                                     "(₱, period)",
+                               title=f"Largest changes in {'contribution' if SHOW_EXP else 'net MDR revenue'} (₱, period)",
                                color=(top.DELTA >= 0).map({True: "Gain", False: "Loss"}),
                                color_discrete_map={"Gain": "#2E8B57", "Loss": "#C0392B"})
                         .update_layout(height=420, showlegend=False).update_yaxes(type="category", title=None),

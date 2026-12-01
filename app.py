@@ -158,7 +158,7 @@ def _parse_dates(s):
 
 
 @st.cache_resource(show_spinner="Loading files…", max_entries=2)
-def load_sources(files):
+def load_sources(files, sig=None):
     card, qr, log = [], [], []
     for name, src in files:
         d = _read_any(src, name)
@@ -501,7 +501,7 @@ if not files:
     st.info("Upload the Card MIS CSV and/or the QRPH sheet in the sidebar.")
     st.stop()
 try:
-    card_raw, qr, load_log = load_sources(tuple(files))
+    card_raw, qr, load_log = load_sources(tuple(files), tuple(file_sig(s) for _, s in files))
 except Exception as e:
     st.error(f"Could not load data: {e}")
     st.stop()
