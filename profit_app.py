@@ -9,9 +9,10 @@ Economics (per merchant / MID / sub-merchant, actual volumes):
   Net MDR revenue    = Gross MDR revenue − Interchange
   Simulated expense  = volume × expense bps / 10,000
   Contribution       = Net MDR revenue − Simulated expense
-  Deposit offset     = required average deposit balance (ADB) whose annual spread covers the MDR shortfall:
-                       ADB = annual shortfall ÷ deposit spread (bps p.a.)
-Sections: ① Profitability Map   ② Floor, Deposit Offset & Repricing
+  Deposit revenue    = set in section ② B, either directly (bps p.a.) or built up:
+                       earning rate × (1 − reserve requirement) − interest paid − other deposit costs
+  Deposit offset     = ADB needed = annual MDR shortfall to floor ÷ deposit revenue (bps p.a.)
+Sections: ① Profitability Map   ② Floor, Deposits & Repricing (A floor · B deposit revenue · C deposit offset · D repricing)
 Data reloads automatically when a repo file is replaced (cache key includes file modified-time + size).
 """
 import calendar
@@ -22,6 +23,7 @@ from datetime import date
 import numpy as np
 import pandas as pd
 import plotly.express as px
+import plotly.graph_objects as go
 import streamlit as st
 from streamlit.delta_generator import DeltaGenerator as _DG
 
@@ -51,7 +53,9 @@ SEPS = [",", ";", "\t", "|"]
 KEEP_COLS = set(CARD_REQUIRED + [DATE_COL, SUB_COL, "CARD_ACCEPTOR_ID", "MCC"])
 AGG_KEYS = ["YEAR_MONTH", "PF_DM_TAG", "PF_DM_NAME", SUB_COL, MID_COL, "INDUSTRY", "MCC", "TRXN_CODE"]
 MAIN_APP_URL = ""          # optional: paste the main dashboard URL to show a link back in the sidebar
-DEFAULT_DEPOSIT_BPS = 300.0  # default deposit spread / FTP benefit (bps p.a.) – change in the app
+# ---- deposit revenue defaults (all editable in section ② B)
+DEP_DEFAULTS = {"dep_mode": "Enter directly (bps p.a.)", "dep_direct": 300.0,
+                "dep_earn": 3.50, "dep_paid": 0.50, "dep_rr": 0.0, "dep_other": 0.0}
 QUAD_COLORS = {"① Protect – high volume, above hurdle": "#2E8B57",
                "② Fix – high volume, below hurdle": "#C0392B",
                "③ Grow – low volume, above hurdle": "#2F80ED",
@@ -301,8 +305,30 @@ def seg_level_picker(prefix, allow_all=False):
     return seg, lv[lvl], d
 
 
+# ---------------- deposit revenue
+for _k, _v in DEP_DEFAULTS.items():                     # initialise once so every part reads the same values
+    st.session_state.setdefault(_k, _v)
+
+
+def _dep(k):
+    """Current deposit setting: the live widget value if on screen, else the saved value (kept across sections)."""
+    return st.session_state.get(f"w_{k}", st.session_state[k])
+
+
+def dep_components():
+    """Net deposit revenue (bps p.a. of ADB) from the section ② B settings."""
+    if _dep("dep_mode") == "Enter directly (bps p.a.)":
+        return float(_dep("dep_direct")), None
+    earn, paid, rr, other = (float(_dep("dep_earn")), float(_dep("dep_paid")), float(_dep("dep_rr")),
+                             float(_dep("dep_other")))
+    gross = earn * 100 * (1 - rr / 100)                  # bps earned on the investable (non-reserve) portion
+    net = gross - paid * 100 - other
+    return net, {"Earning / FTP rate": earn * 100, "Less: reserve drag": -(earn * 100 - gross),
+                 "Less: interest paid": -paid * 100, "Less: other deposit costs": -other, "Net deposit revenue": net}
+
+
 def required_adb(annual_shortfall, dep_bps):
-    """Average deposit balance whose annual spread (dep_bps p.a.) equals the annual shortfall."""
+    """Average deposit balance whose annual revenue (dep_bps p.a.) equals the annual shortfall."""
     if dep_bps <= 0:
         return np.nan
     return np.maximum(annual_shortfall, 0) / (dep_bps / 1e4)
@@ -380,16 +406,11 @@ st.sidebar.caption(f"Margin = MDR − interchange − **{OPEX_BPS:.0f} bps** exp
 REV_LBL = "Contribution (after expense)" if HAS_OPEX else "Net MDR revenue"
 MRG_LBL = "Margin after expense (bps)" if HAS_OPEX else "Net MDR margin (bps)"
 
+DEP_BPS, _ = dep_components()
 st.sidebar.divider()
-st.sidebar.subheader("Deposit revenue")
-DEP_BPS = st.sidebar.number_input(
-    "Deposit spread / revenue (bps p.a. of average balance)", min_value=0.0, value=DEFAULT_DEPOSIT_BPS, step=25.0,
-    key="dep_bps",
-    help="Annual revenue the bank earns per ₱ of average deposit balance (e.g. FTP credit − interest paid). "
-         "300 bps = ₱3 a year per ₱100 of ADB. Used to size the deposit needed to offset an MDR shortfall.")
-st.sidebar.caption(f"₱1M of average deposits earns **{fmt_php(1e6 * DEP_BPS / 1e4)}** a year.")
+st.sidebar.caption(f"Deposit revenue in use: **{DEP_BPS:.0f} bps p.a.** – adjust it in ② → B · Deposit revenue.")
 
-SECTIONS = ["① Profitability Map", "② Floor, Deposit Offset & Repricing"]
+SECTIONS = ["① Profitability Map", "② Floor, Deposits & Repricing"]
 st.title("Merchant Acquiring – Profitability")
 SEC = st.radio("Section", SECTIONS, horizontal=True, key="sec", label_visibility="collapsed")
 st.caption("Basis: **net MDR revenue = Σ(MDR × volume) − Σ(interchange × volume)**"
@@ -477,12 +498,11 @@ if SEC == SECTIONS[0]:
                           "Simulated expense": "{:,.0f}", "Contribution": "{:,.0f}"}, height=380)
         st.caption(f"**MDR needed for hurdle** = interchange + {OPEX_BPS:.0f} bps expense + {hurdle:+.0f} bps hurdle.")
 
-# ================================================================ ② FLOOR, DEPOSIT OFFSET & REPRICING
+# ================================================================ ② FLOOR, DEPOSITS & REPRICING
 if SEC == SECTIONS[1]:
-    st.caption("**A – Floor:** the minimum MDR each merchant should be on. **B – Deposit offset:** if a merchant is "
-               "priced below the floor, how much average deposit balance (ADB) covers the gap. **C – Repricing:** "
-               "test moving merchants to the floor and the effect of losing volume. All parts share the segment, "
-               "level, period and expense below.")
+    st.caption("**A – Floor:** the minimum MDR each merchant should be on. **B – Deposit revenue:** set how much the "
+               "bank earns on merchant deposits. **C – Deposit offset:** deposits needed to support an MDR below the "
+               "floor. **D – Repricing:** test moving merchants to the floor and the effect of losing volume.")
     seg_f, keys, dseg = seg_level_picker("fr", allow_all=True)
     cA, cB, cC, cD = st.columns(4)
     inc_exp = cA.checkbox("Include simulated expense", value=True, key="fr_inc_exp")
@@ -526,21 +546,18 @@ if SEC == SECTIONS[1]:
                 f"today {fmt_php(g.CONTRIB.sum())} → at floor", delta_color="off")
 
     st.markdown("##### Entities priced below their floor – repriced MDR to quote, or deposits to offset")
+    adb_col = f"Deposits needed at current MDR (ADB @ {DEP_BPS:.0f} bps)"
     bt = below.sort_values("UPLIFT", ascending=False)[["NAME", "INDUSTRY", "MCC", "VOLUME", "TICKET", "WTD_IC",
                                                         "WTD_MDR", "FLOOR", "GAP_BPS", "CONTRIB",
                                                         "CONTRIB_AT_FLOOR", "UPLIFT", "ADB_AT_CURRENT"]].copy()
     bt.insert(12, "ANN", bt.UPLIFT * ANN)
     bt.columns = ["Name", "Main industry", "Main MCC", "Volume", "Avg ticket", "Wtd IC", "Current MDR",
                   "Repriced MDR (floor)", "Gap (bps)", "Contribution today", "Contribution at floor",
-                  "Extra MDR revenue (period)", "Extra MDR revenue (annualised)",
-                  f"Deposits needed at current MDR (ADB @ {DEP_BPS:.0f} bps)"]
+                  "Extra MDR revenue (period)", "Extra MDR revenue (annualised)", adb_col]
     money_table(bt, {"Volume": "{:,.0f}", "Avg ticket": "{:,.0f}", "Wtd IC": "{:.2%}", "Current MDR": "{:.2%}",
                      "Repriced MDR (floor)": "{:.2%}", "Gap (bps)": "{:+.1f}", "Contribution today": "{:,.0f}",
                      "Contribution at floor": "{:,.0f}", "Extra MDR revenue (period)": "{:,.0f}",
-                     "Extra MDR revenue (annualised)": "{:,.0f}",
-                     f"Deposits needed at current MDR (ADB @ {DEP_BPS:.0f} bps)": "{:,.0f}"}, height=360)
-    st.caption(f"**Deposits needed** = annualised shortfall to the floor ÷ {DEP_BPS:.0f} bps deposit revenue – i.e. "
-               "the average balance that would make the merchant break even on the floor without repricing.")
+                     "Extra MDR revenue (annualised)": "{:,.0f}", adb_col: "{:,.0f}"}, height=360)
 
     grp = st.radio("Suggested floor by", ["INDUSTRY", "MCC", "TICKET_BAND"], horizontal=True, key="fr_grp",
                    format_func={"INDUSTRY": "Industry", "MCC": "MCC", "TICKET_BAND": "Ticket size band"}.get)
@@ -602,13 +619,59 @@ if SEC == SECTIONS[1]:
     cB.download_button("Download floor by group (CSV)", gs.to_csv(index=False).encode(),
                        file_name=f"mdr_floor_by_{grp.lower()}.csv", key="fr_dl2")
 
-    # ================= PART B – DEPOSIT OFFSET
+    # ================= PART B – DEPOSIT REVENUE
     st.divider()
-    st.subheader("B · Deposit offset – deposits needed to support a given MDR")
-    st.caption(f"If a merchant is priced at an MDR below its floor, the bank can still break even (on the floor's "
-               f"terms) if the merchant keeps enough deposits. **Required ADB = (floor − proposed MDR) × annual volume "
-               f"÷ deposit revenue ({DEP_BPS:.0f} bps p.a.)**. Annual volume = {PER_LBL} volume × {ANN:.2f}. "
-               "Change the deposit bps in the sidebar.")
+    st.subheader("B · Deposit revenue")
+    st.caption("How much the bank earns a year per ₱ of a merchant's average deposit balance (ADB). Used in C to size "
+               "the deposits that offset an MDR below the floor, and in the A table. Settings are kept when you "
+               "switch sections.")
+
+    def _w(fn, label, k, **kw):
+        v = fn(label, value=st.session_state[k], key=f"w_{k}", **kw)
+        st.session_state[k] = v
+        return v
+
+    cA, cB = st.columns([1.3, 2.7])
+    mode = cA.radio("How to set it", ["Enter directly (bps p.a.)", "Build up from rates"],
+                    index=["Enter directly (bps p.a.)", "Build up from rates"].index(st.session_state["dep_mode"]),
+                    key="w_dep_mode")
+    st.session_state["dep_mode"] = mode
+    direct = mode == "Enter directly (bps p.a.)"
+    with cB:
+        c = st.columns(5)
+        _w(c[0].number_input, "Deposit revenue (bps p.a.)", "dep_direct", min_value=0.0, step=25.0,
+           disabled=not direct, help="Net annual revenue per ₱ of ADB, e.g. 300 = ₱3 a year per ₱100.")
+        _w(c[1].number_input, "Earning / FTP rate (% p.a.)", "dep_earn", min_value=0.0, step=0.25, format="%.2f",
+           disabled=direct, help="Rate the bank credits / earns on deposit funds (e.g. FTP or reinvestment yield).")
+        _w(c[2].number_input, "Interest paid to merchant (% p.a.)", "dep_paid", min_value=0.0, step=0.05,
+           format="%.2f", disabled=direct)
+        _w(c[3].number_input, "Reserve requirement (%)", "dep_rr", min_value=0.0, max_value=100.0, step=1.0,
+           disabled=direct, help="Share of the deposit that can't be invested (earns nothing).")
+        _w(c[4].number_input, "Other deposit costs (bps p.a.)", "dep_other", min_value=0.0, step=5.0,
+           disabled=direct, help="e.g. deposit insurance, servicing.")
+    DEP_BPS, parts = dep_components()
+    c = st.columns(3)
+    c[0].metric("Deposit revenue in use", f"{DEP_BPS:.0f} bps p.a.",
+                "entered directly" if direct else "built up from rates", delta_color="off")
+    c[1].metric("Earned a year on ₱1M ADB", fmt_php(1e6 * DEP_BPS / 1e4))
+    c[2].metric("ADB to offset 10 bps of MDR", f"{10 / DEP_BPS:.2f}× annual volume" if DEP_BPS > 0 else "n/a",
+                f"₱100M volume → {fmt_php(100e6 * 10 / DEP_BPS)}" if DEP_BPS > 0 else None, delta_color="off")
+    if DEP_BPS <= 0:
+        st.warning("Deposit revenue is 0 or negative – deposits can't offset an MDR shortfall. Adjust the rates above.")
+    if parts:
+        wf = pd.DataFrame({"Step": list(parts), "bps": list(parts.values())})
+        wf["kind"] = ["absolute"] + ["relative"] * (len(wf) - 2) + ["total"]
+
+        fw = go.Figure(go.Waterfall(x=wf.Step, y=wf.bps, measure=wf.kind, text=[f"{v:+.0f}" for v in wf.bps],
+                                    textposition="outside"))
+        st.plotly_chart(fw.update_layout(title="Deposit revenue build-up (bps p.a. of ADB)", height=340,
+                                         showlegend=False), width="stretch")
+
+    # ================= PART C – DEPOSIT OFFSET
+    st.divider()
+    st.subheader("C · Deposit offset – deposits needed to support a given MDR")
+    st.caption(f"**Required ADB = (floor − proposed MDR) × annual card volume ÷ deposit revenue ({DEP_BPS:.0f} bps "
+               f"p.a., from B)**. Annual volume = {PER_LBL} volume × {ANN:.2f}.")
     pick = st.selectbox("Merchant / entity", g.sort_values("VOLUME", ascending=False).NAME.tolist(), key="dep_pick")
     r = g[g.NAME == pick].iloc[0]
     cA, cB, cC = st.columns(3)
@@ -624,7 +687,6 @@ if SEC == SECTIONS[1]:
         cB.caption(f"Current MDR = {prop:.2%}")
     have_adb = cC.number_input("Merchant's current ADB (₱, optional)", min_value=0.0, value=0.0, step=100000.0,
                                key=f"dep_have_{pick}", help="Existing average deposit balance – shows the remaining gap.")
-
     ann_vol = r.ANN_VOL
     gap_bps = (r.FLOOR - prop) * 1e4
     shortfall = max(0.0, (r.FLOOR - prop) * ann_vol)
@@ -645,19 +707,32 @@ if SEC == SECTIONS[1]:
         st.caption(f"With the merchant's current ADB of **{fmt_php(have_adb)}**, the lowest MDR that still meets the "
                    f"floor is **{max(min_mdr, 0):.2%}** ({(r.FLOOR - min_mdr) * 1e4:.1f} bps below the floor).")
 
+    c1, c2 = st.columns(2)
     mdr_grid = np.round(np.arange(max(0.0, r.WTD_IC - 0.002), r.FLOOR + 0.00001, 0.0005), 6)
     curve = pd.DataFrame({"MDR": mdr_grid,
                           "Deposits needed (ADB)": [required_adb((r.FLOOR - m) * ann_vol, DEP_BPS) for m in mdr_grid]})
     fc = px.line(curve, x="MDR", y="Deposits needed (ADB)", markers=True,
-                 title=f"{pick} – deposits needed at each MDR (deposit revenue {DEP_BPS:.0f} bps p.a.)")
+                 title=f"{pick} – deposits needed at each MDR ({DEP_BPS:.0f} bps deposit revenue)")
     fc.add_vline(x=prop, line_dash="dot", line_color=RR_COLOR, annotation_text=f"proposed {prop:.2%}")
     fc.add_vline(x=r.FLOOR, line_dash="dash", line_color="grey", annotation_text=f"floor {r.FLOOR:.2%}")
     if have_adb:
         fc.add_hline(y=have_adb, line_dash="dash", line_color="#2E8B57", annotation_text="current ADB")
-    st.plotly_chart(fc.update_xaxes(tickformat=".2%").update_layout(height=380, yaxis_title="₱ average balance"),
+    c1.plotly_chart(fc.update_xaxes(tickformat=".2%").update_layout(height=380, yaxis_title="₱ average balance"),
                     width="stretch")
+    dep_grid = [b for b in [100, 150, 200, 250, 300, 350, 400, 500] if b > 0]
+    if DEP_BPS > 0 and round(DEP_BPS) not in dep_grid:
+        dep_grid = sorted(dep_grid + [round(DEP_BPS)])
+    sens = pd.DataFrame({"Deposit revenue (bps)": dep_grid,
+                         "Deposits needed (ADB)": [required_adb(shortfall, b) for b in dep_grid]})
+    sens["In use"] = sens["Deposit revenue (bps)"].eq(round(DEP_BPS)).map({True: "In use", False: "Alternative"})
+    c2.plotly_chart(px.bar(sens, x="Deposit revenue (bps)", y="Deposits needed (ADB)", color="In use",
+                           color_discrete_map={"In use": RR_COLOR, "Alternative": "#A9B8C9"},
+                           text=sens["Deposits needed (ADB)"].map(fmt_php),
+                           title=f"{pick} – deposits needed vs deposit revenue (same {gap_bps:.0f} bps gap)")
+                    .update_xaxes(type="category").update_layout(height=380, legend_title_text="",
+                                                                 yaxis_title="₱ average balance"), width="stretch")
 
-    st.markdown(f"##### Deposit-offset table – below-floor entities at a proposed price")
+    st.markdown("##### Deposit-offset table – below-floor entities at a proposed price")
     cA, cB = st.columns(2)
     tbl_mode = cA.radio("Price each merchant at", ["Current MDR", "Floor − X bps"], horizontal=True, key="dep_tbl_mode")
     x_bps = cB.number_input("X (bps below floor)", min_value=0.0, value=50.0, step=5.0, key="dep_tbl_x",
@@ -670,8 +745,7 @@ if SEC == SECTIONS[1]:
     st.metric(f"Total deposits needed ({len(dt):,} entities)", fmt_php(dt.ADB.sum()),
               f"to cover {fmt_php(dt.SHORT.sum())} a year at {DEP_BPS:.0f} bps", delta_color="off")
     dtab = dt[["NAME", "INDUSTRY", "ANN_VOL", "WTD_IC", "FLOOR", "PROP", "SHORT", "ADB"]].copy()
-    dtab["GAP"] = (dtab.FLOOR - dtab.PROP) * 1e4
-    dtab = dtab[["NAME", "INDUSTRY", "ANN_VOL", "WTD_IC", "FLOOR", "PROP", "GAP", "SHORT", "ADB"]]
+    dtab.insert(6, "GAP", (dtab.FLOOR - dtab.PROP) * 1e4)
     dtab.columns = ["Name", "Main industry", "Annualised volume", "Wtd IC", "Floor MDR", "Proposed MDR",
                     "Bps below floor", "Annual shortfall", f"Deposits needed (ADB @ {DEP_BPS:.0f} bps)"]
     money_table(dtab, {"Annualised volume": "{:,.0f}", "Wtd IC": "{:.2%}", "Floor MDR": "{:.2%}",
@@ -679,13 +753,10 @@ if SEC == SECTIONS[1]:
                        f"Deposits needed (ADB @ {DEP_BPS:.0f} bps)": "{:,.0f}"}, height=340)
     st.download_button("Download deposit-offset table (CSV)", dtab.to_csv(index=False).encode(),
                        file_name="deposit_offset.csv", key="dep_dl")
-    st.caption("Rule of thumb: each 10 bps of MDR below the floor needs deposits of "
-               f"**{10 / DEP_BPS:.2f}× annual card volume** at {DEP_BPS:.0f} bps (e.g. ₱100M volume → "
-               f"{fmt_php(100e6 * 10 / DEP_BPS)} ADB)." if DEP_BPS else "Set a deposit bps in the sidebar.")
 
-    # ================= PART C – REPRICING
+    # ================= PART D – REPRICING
     st.divider()
-    st.subheader("C · Repricing simulator")
+    st.subheader("D · Repricing simulator")
     st.caption(f"Simulated = (new MDR − interchange [− {EXP:.0f} bps expense]) × retained volume. Lost volume takes "
                "its interchange and expense with it. Default = move everyone below the floor up to it.")
     cA, cB = st.columns([1.2, 2.8])
@@ -751,7 +822,6 @@ if SEC == SECTIONS[1]:
         if SHOW_EXP:
             c[2].metric(f"Break-even volume loss – net of {EXP:.0f} bps expense", be_con,
                         "above this, contribution falls", delta_color="off")
-
         measures = [("Net of interchange (net MDR revenue)", "NET_REV", "NEW_NET", "bps of volume (MDR − IC)", 0.0)]
         if SHOW_EXP:
             measures.append((f"Net of interchange + {EXP:.0f} bps expense (contribution)", "CONTRIB",
@@ -777,7 +847,6 @@ if SEC == SECTIONS[1]:
         st.caption("**Repriced** = merchants whose MDR changes in this scenario. **Not repriced** = everyone else in the "
                    "segment (unchanged). At break-even floor pricing (0 bps margin) the repriced group's simulated "
                    "contribution is ₱0 – any positive total comes from the not-repriced merchants.")
-
         xs = np.linspace(0, 0.6, 61)
         up, dn = g[g.UP], g[~g.UP]
         sens_cols = st.columns(len(measures))
@@ -793,7 +862,6 @@ if SEC == SECTIONS[1]:
             f1.add_vline(x=attr, line_dash="dot", line_color=RR_COLOR, annotation_text=f"assumed {attr:.0%}")
             col.plotly_chart(f1.update_xaxes(tickformat=".0%").update_layout(height=400, yaxis_title=None),
                              width="stretch")
-
         top = ch.reindex(ch.DELTA.abs().sort_values(ascending=False).index).head(15).sort_values("DELTA")
         st.plotly_chart(px.bar(top, x="DELTA", y="NAME", orientation="h",
                                title=f"Largest changes in {'contribution' if SHOW_EXP else 'net MDR revenue'} (₱, period)",
